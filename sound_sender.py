@@ -35,9 +35,15 @@ except ImportError:
     sc = None
 
 LOOPBACK_INDEX_BASE = 10000
+SOUNDCARD_MIC_INDEX_BASE = 20000
 
-# Configuration file path
-CONFIG_FILE = 'sender_config.json'
+# Configuration file path (desktop app sets SOUNDSTREAM_DATA_DIR to per-user data dir)
+_data_dir = os.environ.get('SOUNDSTREAM_DATA_DIR', '').strip()
+if _data_dir:
+    os.makedirs(_data_dir, exist_ok=True)
+    CONFIG_FILE = os.path.join(_data_dir, 'sender_config.json')
+else:
+    CONFIG_FILE = 'sender_config.json'
 
 # Initialize logging
 log_messages = deque(maxlen=1000)  # Store last 1000 messages
@@ -767,11 +773,12 @@ def list_audio_devices():
 
     if sc is not None:
         try:
-            loopbacks = sc.all_microphones(include_loopback=True)
+            all_mics = sc.all_microphones(include_loopback=True)
         except Exception:
-            loopbacks = []
+            all_mics = []
+
         idx = LOOPBACK_INDEX_BASE
-        for mic in loopbacks:
+        for mic in all_mics:
             if getattr(mic, 'isloopback', False):
                 devices.append({
                     'index': idx,
@@ -780,13 +787,30 @@ def list_audio_devices():
                     'raw_name': mic.name,
                     'is_virtual': True,
                     'is_loopback': True,
+                    'is_soundcard': True,
                 })
                 idx += 1
+
+        # Physical microphones via soundcard (works without PyAudio in packaged app)
+        mic_idx = SOUNDCARD_MIC_INDEX_BASE
+        for mic in all_mics:
+            if getattr(mic, 'isloopback', False):
+                continue
+            devices.append({
+                'index': mic_idx,
+                'id': mic.id,
+                'name': mic.name,
+                'raw_name': mic.name,
+                'is_virtual': False,
+                'is_loopback': False,
+                'is_soundcard': True,
+            })
+            mic_idx += 1
     return devices
 
 
 class SoundCardLoopbackStream:
-    """PyAudio-like read() wrapper around soundcard WASAPI loopback recorder."""
+    """PyAudio-like read() wrapper around a soundcard recorder (loopback or mic)."""
 
     def __init__(self, mic_id, rate, channels=1):
         if sc is None:
@@ -826,8 +850,8 @@ class SoundCardLoopbackStream:
 
 
 def open_audio_input_stream(device, rate, chunk, channels=1, py_audio_format=None):
-    """Open either a soundcard loopback stream or a PyAudio input stream."""
-    if device.get('is_loopback'):
+    """Open either a soundcard stream (loopback/mic) or a PyAudio input stream."""
+    if device.get('is_loopback') or device.get('is_soundcard'):
         return SoundCardLoopbackStream(device['id'], rate, channels)
     pa = get_audio_instance()
     fmt = py_audio_format if py_audio_format is not None else FORMAT

@@ -16,11 +16,25 @@
 - [ARCHITECTURE.md](ARCHITECTURE.md) — 项目架构、协议、音频链路与稳定性设计
 - [README_3AMP.md](README_3AMP.md) — V2 三路分频版接线与功能说明
 - [README_BLUETOOTH.md](README_BLUETOOTH.md) — 蓝牙单机固件说明
+- [PACKAGING.md](PACKAGING.md) — Electron 桌面单应用打包指南
 - [agent.md](agent.md) — 开发/代理速查
 
 ## 快速开始
 
-### 启动 PC 端服务
+### 桌面应用（推荐给普通用户）
+
+已内置 Electron 桌面壳与打包好的 Python 后端，用户无需安装 Python：
+
+```powershell
+cd desktop
+npm install
+npm run dist:win     # macOS: npm run dist:mac；Linux: npm run dist:linux
+```
+
+Windows 安装包输出：`desktop/release/EMBRACING Stage Box-0.2.0-win-x64.exe`
+打包后双击打开即可，自动启动本地服务并显示界面。详见 [PACKAGING.md](PACKAGING.md)。
+
+### 启动 PC 端服务（源码开发模式）
 
 Windows 可双击 `start_web.bat`，或手动运行：
 

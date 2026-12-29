@@ -8,6 +8,8 @@ from flask import Flask, jsonify, request, send_from_directory
 from flask_socketio import SocketIO, emit
 from flask_cors import CORS
 from queue import Queue, Full
+import os
+import sys
 import threading
 import time
 import webbrowser
@@ -28,7 +30,11 @@ except ImportError:
     NOISE_REDUCE_AVAILABLE = False
     print("Warning: noisereduce library not found. Noise reduction feature will be disabled.")
 
-app = Flask(__name__, static_folder='static', static_url_path='')
+# Works both from the source tree and inside a PyInstaller bundle
+BASE_DIR = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
+STATIC_DIR = os.path.join(BASE_DIR, 'static')
+
+app = Flask(__name__, static_folder=STATIC_DIR, static_url_path='')
 app.config['SECRET_KEY'] = 'soundstream-secret-key'
 CORS(app)
 
@@ -222,7 +228,13 @@ def _cleanup_streaming_resources(wait_thread=True):
 @app.route('/')
 def index():
     """Serve the main web interface"""
-    return send_from_directory('static', 'index.html')
+    return send_from_directory(STATIC_DIR, 'index.html')
+
+
+@app.route('/api/health')
+def health():
+    """Simple readiness probe for the desktop wrapper."""
+    return jsonify({'status': 'ok', 'version': '0.2'})
 
 
 @app.route('/api/config', methods=['GET'])
@@ -861,7 +873,9 @@ def handle_disconnect():
 
 
 if __name__ == '__main__':
-    url = "http://localhost:6001"
+    host = os.environ.get('SOUNDSTREAM_HOST', '0.0.0.0')
+    port = int(os.environ.get('SOUNDSTREAM_PORT', '6001'))
+    url = f"http://localhost:{port}" if host == '0.0.0.0' else f"http://{host}:{port}"
     print("=" * 80)
     print("SoundStream Web Interface")
     print("=" * 80)
@@ -870,7 +884,8 @@ if __name__ == '__main__':
     print("=" * 80)
     print("\nTip: Click 'Auto-Setup' in the web UI to discover vests and pick your audio source automatically.\n")
 
-    # Best-effort auto-open browser for non-technical desktop users
-    threading.Timer(1.2, lambda: webbrowser.open(url)).start()
+    # Desktop app (Electron) sets SOUNDSTREAM_NO_BROWSER=1 and opens its own window.
+    if os.environ.get('SOUNDSTREAM_NO_BROWSER') != '1':
+        threading.Timer(1.2, lambda: webbrowser.open(url)).start()
 
-    socketio.run(app, host='0.0.0.0', port=6001, debug=False, allow_unsafe_werkzeug=True)
+    socketio.run(app, host=host, port=port, debug=False, allow_unsafe_werkzeug=True)

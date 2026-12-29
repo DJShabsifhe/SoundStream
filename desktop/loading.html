@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+  <title>拾聪 EMBRACING Stage Box</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; }
+    body {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #f2f2ef;
+      color: #111;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+      user-select: none;
+    }
+    .box { display: flex; flex-direction: column; align-items: center; gap: 18px; }
+    svg { width: 64px; height: 88px; }
+    .brand { font-size: 12px; letter-spacing: 0.18em; color: #6f6f68; }
+    .status { display: flex; align-items: center; gap: 8px; font-size: 12px; font-family: Consolas, "Courier New", monospace; color: #55554f; }
+    .dot { width: 8px; height: 8px; background: #e84a1b; animation: pulse 1.2s ease-in-out infinite; }
+    .bar { width: 180px; height: 2px; background: #d4d4ce; overflow: hidden; }
+    .bar::after { content: ""; display: block; width: 40%; height: 100%; background: #111; animation: slide 1.3s ease-in-out infinite; }
+    @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
+    @keyframes slide { 0% { transform: translateX(-100%); } 100% { transform: translateX(350%); } }
+  </style>
+</head>
+<body>
+  <div class="box">
+    <svg viewBox="56 38 88 124" fill="none" aria-hidden="true">
+      <rect x="64" y="62" width="16" height="76" fill="#111111"/>
+      <rect x="94" y="44" width="16" height="112" fill="#111111"/>
+      <rect x="124" y="62" width="16" height="50" fill="#111111"/>
+      <circle cx="132" cy="131" r="8" fill="#E84A1B"/>
+    </svg>
+    <div class="brand">拾聪 EMBRACING · STAGE BOX</div>
+    <div class="bar"></div>
+    <div class="status"><span class="dot"></span>正在启动本地服务…</div>
+  </div>
+</body>
+</html>

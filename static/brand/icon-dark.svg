@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200" width="512" height="512">
+  <!-- 拾聪 Embracing · 极简工业符号（3根声学立柱 + 1枚脉冲定位点，零 Wi-Fi 俗套） -->
+  <rect width="200" height="200" fill="#111111"/>
+  <!-- Left & Right balanced structural bars (Embracing) + center sternum bar -->
+  <rect x="64" y="62" width="14" height="76" fill="#F2F2EF"/>
+  <rect x="93" y="44" width="14" height="112" fill="#F2F2EF"/>
+  <rect x="122" y="62" width="14" height="50" fill="#F2F2EF"/>
+  <!-- Single surgical Braun-orange pulse dot -->
+  <circle cx="129" cy="131" r="7" fill="#E84A1B"/>
+</svg>

@@ -1,417 +1,401 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="zh-CN">
 
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>SoundStream WebUI</title>
-    <script src="https://cdn.tailwindcss.com"></script>
-    <!-- Google Fonts: Outfit -->
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&display=swap" rel="stylesheet">
-    <script>
-        tailwind.config = {
-            theme: {
-                extend: {
-                    fontFamily: {
-                        sans: ['Outfit', 'sans-serif'],
-                    },
-                    colors: {
-                        glass: {
-                            100: 'rgba(255, 255, 255, 0.05)',
-                            200: 'rgba(255, 255, 255, 0.1)',
-                            300: 'rgba(255, 255, 255, 0.15)'
-                        }
-                    },
-                    animation: {
-                        'blob': 'blob 7s infinite',
-                        'fade-in': 'fadeIn 0.5s ease-out forwards',
-                        'slide-up': 'slideUp 0.5s ease-out forwards',
-                    },
-                    keyframes: {
-                        blob: {
-                            '0%': { transform: 'translate(0px, 0px) scale(1)' },
-                            '33%': { transform: 'translate(30px, -50px) scale(1.1)' },
-                            '66%': { transform: 'translate(-20px, 20px) scale(0.9)' },
-                            '100%': { transform: 'translate(0px, 0px) scale(1)' },
-                        },
-                        fadeIn: {
-                            '0%': { opacity: '0' },
-                            '100%': { opacity: '1' },
-                        },
-                        slideUp: {
-                            '0%': { transform: 'translateY(20px)', opacity: '0' },
-                            '100%': { transform: 'translateY(0)', opacity: '1' },
-                        }
-                    }
-                }
-            }
-        }
-    </script>
-    <link rel="stylesheet" href="style.css">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>拾聪 EMBRACING</title>
+  <link rel="icon" type="image/svg+xml" href="brand/icon-dark.svg">
+  <link rel="stylesheet" href="style.css">
 </head>
 
-<body class="bg-gray-75 min-h-screen text-black font-sans overflow-x-hidden selection:bg-gray-300 selection:text-black">
+<body>
+  <div class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand" aria-label="拾聪 EMBRACING">
+          <svg class="brand-icon" viewBox="56 38 88 124" fill="none" aria-hidden="true">
+            <rect x="64" y="62" width="16" height="76" fill="#F2F2EF"/>
+            <rect x="94" y="44" width="16" height="112" fill="#F2F2EF"/>
+            <rect x="124" y="62" width="16" height="50" fill="#F2F2EF"/>
+            <circle cx="132" cy="131" r="8" fill="#E84A1B"/>
+          </svg>
+          <span class="brand-divider" aria-hidden="true"></span>
+          <span class="brand-zh">拾聪</span>
+          <span class="brand-en">EMBRACING</span>
+        </div>
 
-    <div class="relative z-10 container mx-auto px-4 py-8 max-w-7xl h-screen flex flex-col">
-        <!-- Header -->
-        <header class="mb-8 flex items-center justify-between animate-fade-in">
-            <div class="flex items-center gap-4">
+        <div id="statusPill" class="status-pill idle">
+          <span id="statusDot" class="led-dot idle"></span>
+          <span id="statusText">待机</span>
+        </div>
+      </div>
+    </header>
+
+    <main class="main">
+      <!-- ==================== VIEW: CONSOLE ==================== -->
+      <section id="viewConsole" class="view active">
+        <div class="page-header">
+          <h1 class="page-title">控制台</h1>
+          <div class="header-actions">
+            <button type="button" class="btn btn-sm" id="openSetupBtn">重新配置</button>
+            <button type="button" class="btn btn-sm" id="scanBtn">扫描</button>
+            <button type="button" class="btn btn-sm" id="addDeviceBtn">添加</button>
+          </div>
+        </div>
+
+        <div class="console-grid">
+          <!-- Left Control Rail -->
+          <div class="console-left">
+            <div class="section-header">
+              <h2 class="section-title">控制</h2>
+              <button type="button" class="btn-link" id="refreshAudioBtn">刷新</button>
+            </div>
+
+            <div class="section-body stack">
+              <div class="field">
+                <label class="label" for="audioDeviceSelect">音源</label>
+                <select id="audioDeviceSelect" class="select">
+                  <option value="">自动选择</option>
+                </select>
+              </div>
+
+              <div class="btn-row">
+                <button type="button" id="startBtn" class="btn btn-primary">开始</button>
+                <button type="button" id="stopBtn" class="btn" disabled>停止</button>
+              </div>
+
+              <div class="field">
+                <div class="field-row">
+                  <label class="label" for="volumeSlider">强度</label>
+                  <div style="display:flex; align-items:center; gap:8px;">
+                    <span id="gainValue" class="mono" style="font-size:12px; font-weight:700;">2.0x</span>
+                    <button type="button" id="muteBtn" class="btn btn-sm">静音</button>
+                  </div>
+                </div>
+                <input id="volumeSlider" type="range" min="0" max="4" step="0.1" value="2.0" class="slider">
+              </div>
+
+              <div class="toggle-list">
+                <div class="toggle-row">
+                  <div>
+                    <div class="toggle-title">双频分频</div>
+                    <div class="toggle-desc" id="crossoverDesc">胸部低频 / 左右肩高频（需 V2）</div>
+                  </div>
+                  <label class="switch">
+                    <input type="checkbox" id="crossoverToggle">
+                    <span class="switch-track"></span>
+                  </label>
+                </div>
+
+                <div class="toggle-row">
+                  <div>
+                    <div class="toggle-title">降噪</div>
+                    <div class="toggle-desc">抑制底噪</div>
+                  </div>
+                  <label class="switch">
+                    <input type="checkbox" id="noiseReductionToggle">
+                    <span class="switch-track"></span>
+                  </label>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right Column -->
+          <div class="console-right">
+            <!-- Frequency Analyzer -->
+            <div class="section">
+              <div class="section-header">
+                <div style="display:flex; align-items:center; gap:10px;">
+                  <h2 class="section-title">频谱</h2>
+                  <span id="vizModePill" class="status-pill idle" style="height:22px; font-size:11px; padding:0 8px;">
+                    <span id="vizModeDot" class="led-dot idle"></span>
+                    <span id="vizModeText">待机</span>
+                  </span>
+                </div>
+
+                <div class="viz-controls">
+                  <span id="clipIndicator" class="clip-tag">CLIP</span>
+                  <div class="meter">
+                    <div class="meter-track">
+                      <div id="volumeBar" class="meter-fill"></div>
+                      <div id="peakHoldMarker" class="meter-peak"></div>
+                    </div>
+                    <span id="volumePercent" class="mono" style="font-size:12px; width:36px; text-align:right;">0%</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="section-body">
+                <div id="waveformStage" class="viz-stage">
+                  <canvas id="waveformCanvas"></canvas>
+                  <div id="waveformOverlay" class="viz-overlay">点击「开始」播放音频</div>
+                </div>
+
+                <div class="viz-footer">
+                  <div class="viz-legend">
+                    <span><i class="swatch" id="legendSwatchA" style="background:#e84a1b;"></i><em id="legendLowLabel" style="font-style:normal;">胸部 ≤220 Hz</em></span>
+                    <span><i class="swatch" id="legendSwatchB" style="background:#2563eb;"></i><em id="legendHighLabel" style="font-style:normal;">左右肩 &gt;220 Hz</em></span>
+                  </div>
+                  <div style="display:flex; align-items:center; gap:8px;">
+                    <span>PEAK <strong id="peakValue" style="color:var(--ink);">0%</strong></span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Devices -->
+            <div class="section">
+              <div class="section-header">
+                <h2 class="section-title">设备</h2>
+                <span id="deviceSummaryPill" class="status-pill idle" style="height:22px; font-size:11px; padding:0 8px;">
+                  <span id="deviceSummaryDot" class="led-dot idle"></span>
+                  <span id="deviceCount">0 台</span>
+                </span>
+              </div>
+              <div id="deviceList" class="device-grid"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW: SETUP ==================== -->
+      <section id="viewSetup" class="view">
+        <div class="page-header">
+          <h1 class="page-title">初始化</h1>
+          <button type="button" class="btn btn-sm" id="skipSetupBtn">跳过</button>
+        </div>
+
+        <div class="setup-wrap">
+          <div class="stepper" role="tablist">
+            <button type="button" class="step-item active" data-step="1" id="stepBtn1">
+              <span class="step-num">1</span>
+              <span class="step-label">连接设备</span>
+            </button>
+            <button type="button" class="step-item" data-step="2" id="stepBtn2">
+              <span class="step-num">2</span>
+              <span class="step-label">选择音源</span>
+            </button>
+            <button type="button" class="step-item" data-step="3" id="stepBtn3">
+              <span class="step-num">3</span>
+              <span class="step-label">完成</span>
+            </button>
+          </div>
+
+          <div class="setup-card">
+            <!-- Step 1 -->
+            <div id="setupStep1" class="setup-panel active">
+              <div class="section-header">
+                <h2 class="section-title">背心连接</h2>
+                <button type="button" class="btn btn-primary btn-sm" id="setupAutoScanBtn">自动扫描</button>
+              </div>
+              <div class="setup-body">
+                <div class="intro-box">
+                  <div class="intro-title">
+                    <span>拾聪 EMBRACING Stage Box <span class="version-box">v0.2</span></span>
+                    <span class="intro-tag">背心振动控制端</span>
+                  </div>
+                  <p class="intro-copy">把电脑播放的声音通过 Wi-Fi 送到背心。V1 全频输出；V2 把低频送到胸部，高频送到左右肩。</p>
+                  <div class="usage-grid">
+                    <div class="usage-step"><strong>01 连接设备</strong><span>背心通电，并与电脑连接同一个 Wi-Fi</span></div>
+                    <div class="usage-step"><strong>02 选择音源</strong><span>播放电脑声音选「系统回环」；用麦克风选「麦克风」</span></div>
+                    <div class="usage-step"><strong>03 调节并播放</strong><span>在控制台调好强度，点「开始」。V2 可打开双频分频</span></div>
+                  </div>
+                </div>
+
+                <div class="led-strip">
+                  <div class="led-strip-cell"><span class="led-dot ready"></span>绿灯 已连接</div>
+                  <div class="led-strip-cell"><span class="led-dot playing"></span>蓝灯 播放中</div>
+                  <div class="led-strip-cell"><span class="led-dot busy"></span>橙灯 缓冲满</div>
+                  <div class="led-strip-cell"><span class="led-dot offline"></span>红灯 未连接</div>
+                </div>
+
                 <div>
-                    <h1 class="text-3xl font-bold text-black">
-                        SoundStream</h1>
-                    <p class="text-black text-sm font-medium tracking-wide">WebUI</p>
+                  <div class="field-row" style="margin-bottom:8px;">
+                    <span class="label">已发现设备</span>
+                    <button type="button" class="btn-link" id="setupManualAddBtn">手动添加</button>
+                  </div>
+                  <div id="setupDeviceList" class="setup-list"></div>
                 </div>
+              </div>
+              <div class="setup-footer">
+                <span id="setupStep1Hint" class="mono" style="font-size:12px; color:var(--ink-3);">电脑和背心要连在同一个 Wi-Fi</span>
+                <button type="button" class="btn btn-primary" id="setupNext1">下一步</button>
+              </div>
             </div>
 
-            <div class="flex items-center gap-4">
-                <div class="glass-panel px-4 py-2 rounded-xl flex items-center gap-3 border border-white/10">
-                    <div class="relative">
-                        <div id="statusDot" class="w-2.5 h-2.5 rounded-full bg-gray-500 transition-colors duration-300">
-                        </div>
-                        <div id="statusPing"
-                            class="absolute inset-0 w-2.5 h-2.5 rounded-full bg-gray-500 animate-ping opacity-0"></div>
-                    </div>
-                    <span id="statusText" class="text-sm font-medium text-black">System Ready</span>
-                </div>
-            </div>
-        </header>
-
-        <!-- Main Grid -->
-        <div class="grid grid-cols-1 lg:grid-cols-12 gap-8 flex-1 min-h-0">
-
-            <!-- Left Sidebar (Controls) -->
-            <div class="lg:col-span-4 space-y-6 animate-slide-up" style="animation-delay: 0.1s;">
-
-                <!-- Audio Control Card -->
-                <div class="glass-card p-6 rounded-3xl border border-white/5 relative overflow-hidden group">
-                    <div class="absolute inset-0 opacity-0 group-hover:opacity-100 transition-opacity duration-500">
-                    </div>
-
-                    <h2 class="text-xl font-semibold mb-6 flex items-center gap-2">
-                        <svg class="w-5 h-5 text-primary" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                d="M12 6V4m0 2a2 2 0 100 4m0-4a2 2 0 110 4m-6 8a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4m6 6v10m6-2a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4">
-                            </path>
-                        </svg>
-                        Control Center
-                    </h2>
-
-                    <div class="space-y-6 relative z-10">
-                        <!-- Device Select -->
-                        <div class="space-y-2">
-                            <label class="text-xs font-semibold text-black uppercase tracking-wider">Input
-                                Source</label>
-                            <div class="relative">
-                                <select id="audioDeviceSelect"
-                                    class="w-full bg-white/50 border border-black/20 rounded-xl px-4 py-3 text-sm text-black focus:outline-none focus:border-black/50 focus:ring-1 focus:ring-black/50 transition-all appearance-none cursor-pointer hover:bg-white/70">
-                                    <option value="">Select source...</option>
-                                </select>
-                                <div
-                                    class="absolute right-4 top-1/2 -translate-y-1/2 pointer-events-none text-gray-400">
-                                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                            d="M19 9l-7 7-7-7"></path>
-                                    </svg>
-                                </div>
-                            </div>
-                        </div>
-
-                        <!-- Action Buttons -->
-                        <div class="grid grid-cols-2 gap-4">
-                            <button id="startBtn" class="btn-primary relative overflow-hidden group">
-                                <span class="relative z-10 flex items-center justify-center gap-2">
-                                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                            d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z">
-                                        </path>
-                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                            d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path>
-                                    </svg>
-                                    Start
-                                </span>
-                                <div
-                                    class="absolute inset-0 opacity-0 group-hover:opacity-100 transition-opacity duration-300">
-                                </div>
-                            </button>
-
-                            <button id="stopBtn" disabled class="btn-secondary">
-                                <span class="flex items-center justify-center gap-2">
-                                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                            d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path>
-                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                            d="M9 10a1 1 0 011-1h4a1 1 0 011 1v4a1 1 0 01-1 1h-4a1 1 0 01-1-1v-4z">
-                                        </path>
-                                    </svg>
-                                    Stop
-                                </span>
-                            </button>
-                        </div>
-
-                        <!-- Noise Reduction Toggle -->
-                        <div class="flex items-center justify-between p-3 rounded-xl bg-white/5 border border-white/5">
-                            <div class="flex items-center gap-3">
-                                <div
-                                    class="w-8 h-8 rounded-full bg-primary/20 flex items-center justify-center text-primary">
-                                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                            d="M19.428 15.428a2 2 0 00-1.022-.547l-2.384-.477a6 6 0 00-3.86.517l-.318.158a6 6 0 01-3.86.517L6.05 15.21a2 2 0 00-1.806.547M8 4h8l-1 1v5.172a2 2 0 00.586 1.414l5 5c1.26 1.26.367 3.414-1.415 3.414H4.828c-1.782 0-2.674-2.154-1.414-3.414l5-5A2 2 0 009 10.172V5L8 4z">
-                                        </path>
-                                    </svg>
-                                </div>
-                                <div>
-                                    <span class="text-sm font-medium text-black">Noise Reduction</span>
-                                    <p class="text-xs text-black/70">Reduce background static</p>
-                                </div>
-                            </div>
-                            <label class="relative inline-flex items-center cursor-pointer">
-                                <input type="checkbox" id="noiseReductionToggle" class="sr-only peer">
-                                <div
-                                    class="w-11 h-6 bg-gray-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-primary">
-                                </div>
-                            </label>
-                        </div>
-                    </div>
+            <!-- Step 2 -->
+            <div id="setupStep2" class="setup-panel">
+              <div class="section-header">
+                <h2 class="section-title">音频输入</h2>
+                <button type="button" class="btn btn-sm" id="setupRefreshAudioBtn">刷新</button>
+              </div>
+              <div class="setup-body">
+                <div class="field">
+                  <label class="label" for="setupAudioSelect">输入设备</label>
+                  <select id="setupAudioSelect" class="select"></select>
                 </div>
 
-                <!-- Device Management -->
-                <div class="glass-card p-6 rounded-3xl border border-white/5">
-                    <h2 class="text-xl font-semibold mb-6 flex items-center gap-2">
-                        <svg class="w-5 h-5 text-accent" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10">
-                            </path>
-                        </svg>
-                        Network Devices
-                    </h2>
-
-                    <div class="grid grid-cols-2 gap-3">
-                        <button id="scanBtn"
-                            class="btn-glass flex flex-col items-center justify-center py-4 gap-2 group">
-                            <div
-                                class="w-10 h-10 rounded-full bg-accent/10 flex items-center justify-center text-accent group-hover:scale-110 transition-transform">
-                                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                        d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"></path>
-                                </svg>
-                            </div>
-                            <span class="text-xs font-medium">Scan Network</span>
-                        </button>
-
-                        <button id="addDeviceBtn"
-                            class="btn-glass flex flex-col items-center justify-center py-4 gap-2 group">
-                            <div
-                                class="w-10 h-10 rounded-full bg-primary/10 flex items-center justify-center text-primary group-hover:scale-110 transition-transform">
-                                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                        d="M12 4v16m8-8H4"></path>
-                                </svg>
-                            </div>
-                            <span class="text-xs font-medium">Add Manual</span>
-                        </button>
-                    </div>
+                <div class="field">
+                  <label class="label">输出模式</label>
+                  <div class="btn-row">
+                    <button type="button" id="setupModeMono" class="btn">全频</button>
+                    <button type="button" id="setupModeDual" class="btn">双频分频</button>
+                  </div>
+                  <div class="toggle-desc" id="setupModeHint"></div>
                 </div>
+              </div>
+              <div class="setup-footer">
+                <button type="button" class="btn" id="setupBack2">上一步</button>
+                <button type="button" class="btn btn-primary" id="setupNext2">下一步</button>
+              </div>
             </div>
 
-            <!-- Center/Right Panel (Visualizer & List) -->
-            <div class="lg:col-span-8 flex flex-col gap-6 animate-slide-up" style="animation-delay: 0.2s;">
-
-                <!-- Visualizer Card -->
-                <div
-                    class="glass-card p-1 rounded-3xl border border-white/5 relative overflow-hidden min-h-[240px] flex flex-col">
-                    <div class="absolute top-6 left-6 z-10">
-                        <h2 class="text-xl font-semibold flex items-center gap-2">
-                            <svg class="w-5 h-5 text-secondary" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                    d="M9 19V6l12-3v13M9 19c0 1.105-1.343 2-3 2s-3-.895-3-2 1.343-2 3-2 3 .895 3 2zm12-3c0 1.105-1.343 2-3 2s-3-.895-3-2 1.343-2 3-2 3 .895 3 2zM9 10l12-3">
-                                </path>
-                            </svg>
-                            Live Spectrum
-                        </h2>
-                    </div>
-
-                    <!-- Volume Indicator -->
-                    <div class="absolute top-6 right-6 z-10 flex items-center gap-3">
-                        <div class="text-xs font-mono text-gray-400">VOL</div>
-                        <div class="w-32 h-1.5 bg-dark-300/50 rounded-full overflow-hidden backdrop-blur-sm">
-                            <div id="volumeBar" class="h-full bg-black transition-all duration-75 w-0">
-                            </div>
-                        </div>
-                        <div id="volumePercent" class="text-xs font-mono text-white w-8 text-right">0%</div>
-                    </div>
-
-                    <canvas id="waveformCanvas" class="w-full h-full rounded-[20px] bg-dark-400/30"></canvas>
+            <!-- Step 3 -->
+            <div id="setupStep3" class="setup-panel">
+              <div class="section-header">
+                <h2 class="section-title">确认</h2>
+              </div>
+              <div class="setup-body">
+                <div class="summary-grid">
+                  <div class="summary-box">
+                    <div class="k">设备</div>
+                    <div class="v" id="summaryDevices">0 台</div>
+                  </div>
+                  <div class="summary-box">
+                    <div class="k">音源</div>
+                    <div class="v" id="summaryAudio">—</div>
+                  </div>
+                  <div class="summary-box">
+                    <div class="k">模式</div>
+                    <div class="v" id="summaryMode">标准</div>
+                  </div>
                 </div>
 
-                <!-- Devices List -->
-                <div class="glass-card flex-1 rounded-3xl border border-white/5 flex flex-col overflow-hidden">
-                    <div class="p-6 border-b border-white/5 flex items-center justify-between">
-                        <h2 class="text-xl font-semibold">Connected Devices</h2>
-                        <span id="deviceCount"
-                            class="px-3 py-1 rounded-full bg-white/5 text-xs font-medium text-gray-300 border border-white/5">0
-                            Active</span>
-                    </div>
-
-                    <div id="deviceList"
-                        class="p-6 grid grid-cols-1 md:grid-cols-2 gap-4 overflow-y-auto custom-scrollbar">
-                        <!-- Devices will be injected here -->
-                        <div class="col-span-full flex flex-col items-center justify-center py-12 text-gray-500">
-                            <div class="w-16 h-16 rounded-full bg-white/5 flex items-center justify-center mb-4">
-                                <svg class="w-8 h-8 opacity-50" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                        d="M9.75 17L9 20l-1 1h8l-1-1-.75-3M3 13h18M5 17h14a2 2 0 002-2V5a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z">
-                                    </path>
-                                </svg>
-                            </div>
-                            <p>No devices connected</p>
-                        </div>
-                    </div>
+                <div class="field">
+                  <div class="field-row">
+                    <label class="label" for="setupVolumeSlider">初始强度</label>
+                    <span id="setupGainValue" class="mono" style="font-size:12px; font-weight:700;">2.0x</span>
+                  </div>
+                  <input id="setupVolumeSlider" type="range" min="0" max="4" step="0.1" value="2.0" class="slider">
                 </div>
-
-                <!-- Logs Toggle -->
-                <div class="glass-card rounded-2xl border border-white/5 overflow-hidden col-span-12 w-full">
-                    <button id="logsToggle"
-                        class="w-full px-6 py-3 flex items-center justify-between hover:bg-white/5 transition-colors">
-                        <span class="text-sm font-medium text-gray-400 flex items-center gap-2">
-                            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                    d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path>
-                            </svg>
-                            System Logs
-                        </span>
-                        <svg id="logsChevron" class="w-4 h-4 text-gray-500 transition-transform" fill="none"
-                            stroke="currentColor" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7">
-                            </path>
-                        </svg>
-                    </button>
-                    <div id="logsContent" class="hidden border-t border-white/5">
-                        <div class="p-4">
-                            <div class="flex justify-end mb-2">
-                                <button id="clearLogsBtn"
-                                    class="text-xs text-gray-500 hover:text-white transition-colors">Clear
-                                    History</button>
-                            </div>
-                            <div id="logsContainer"
-                                class="h-32 overflow-y-auto font-mono text-xs text-gray-400 space-y-1 custom-scrollbar p-2 bg-black/20 rounded-lg">
-                            </div>
-                        </div>
-                    </div>
-                </div>
-
+              </div>
+              <div class="setup-footer">
+                <button type="button" class="btn" id="setupBack3">上一步</button>
+                <button type="button" class="btn btn-primary" id="finishAndStartBtn">完成并开始播放</button>
+              </div>
             </div>
+          </div>
         </div>
+      </section>
+    </main>
+
+    <div class="ticker" aria-hidden="true">
+      <div class="ticker-track">
+        <div class="ticker-group">
+          <span>拾聪 <b>EMBRACING</b></span>
+          <span><b>胸部低频 / 左右肩高频</b></span>
+          <span>系统声音 / 麦克风输入</span>
+          <span>STAGE BOX <b>v0.2</b></span>
+        </div>
+        <div class="ticker-group">
+          <span>拾聪 <b>EMBRACING</b></span>
+          <span><b>胸部低频 / 左右肩高频</b></span>
+          <span>系统声音 / 麦克风输入</span>
+          <span>STAGE BOX <b>v0.2</b></span>
+        </div>
+      </div>
     </div>
 
-    <!-- Modals (Glassmorphism Style) -->
-    <!-- Add Device Modal -->
-    <div id="addDeviceModal" class="fixed inset-0 z-50 hidden">
-        <div class="absolute inset-0 bg-black/60 backdrop-blur-sm transition-opacity"
-            onclick="closeModal('addDeviceModal')"></div>
-        <div class="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-full max-w-md p-4">
-            <div
-                class="glass-card rounded-3xl border border-white/10 overflow-hidden shadow-2xl transform transition-all scale-100">
-                <div class="p-6 border-b border-white/5 flex justify-between items-center bg-white/5">
-                    <h3 class="text-lg font-semibold text-white">Add New Device</h3>
-                    <button onclick="closeModal('addDeviceModal')" class="text-gray-400 hover:text-white"><svg
-                            class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                d="M6 18L18 6M6 6l12 12"></path>
-                        </svg></button>
-                </div>
-                <div class="p-6 space-y-4">
-                    <div class="space-y-2">
-                        <label class="text-xs text-gray-400 uppercase font-semibold">Device Name</label>
-                        <input type="text" id="deviceName" class="input-glass w-full" placeholder="Living Room Speaker">
-                    </div>
-                    <div class="grid grid-cols-3 gap-4">
-                        <div class="col-span-2 space-y-2">
-                            <label class="text-xs text-gray-400 uppercase font-semibold">IP Address</label>
-                            <input type="text" id="deviceIP" class="input-glass w-full" placeholder="192.168.1.x">
-                        </div>
-                        <div class="space-y-2">
-                            <label class="text-xs text-gray-400 uppercase font-semibold">Port</label>
-                            <input type="number" id="devicePort" class="input-glass w-full" value="6666">
-                        </div>
-                    </div>
-                </div>
-                <div class="p-6 border-t border-white/5 flex gap-3 bg-black/20">
-                    <button onclick="closeModal('addDeviceModal')" class="btn-secondary flex-1">Cancel</button>
-                    <button id="saveDeviceBtn" class="btn-primary flex-1">Add Device</button>
-                </div>
-            </div>
+    <footer class="app-footer">
+      <div class="app-footer-inner">
+        <span>非医疗设备，心脏起搏器佩戴者禁用</span>
+        <span class="footer-model">Stage Box <span class="version-box">v0.2</span></span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Add Device Modal -->
+  <div id="addDeviceModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="addModalTitle">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="addModalTitle">添加设备</h3>
+        <button type="button" class="btn-icon" data-close="addDeviceModal" aria-label="关闭">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="field">
+          <label class="label" for="deviceName">名称</label>
+          <input type="text" id="deviceName" class="input" placeholder="PULSE-01">
         </div>
-    </div>
-
-    <!-- Edit Device Modal -->
-    <div id="editDeviceModal" class="fixed inset-0 z-50 hidden">
-        <div class="absolute inset-0 bg-black/60 backdrop-blur-sm" onclick="closeModal('editDeviceModal')"></div>
-        <div class="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-full max-w-md p-4">
-            <div class="glass-card rounded-3xl border border-white/10 overflow-hidden shadow-2xl">
-                <div class="p-6 border-b border-white/5 flex justify-between items-center bg-white/5">
-                    <h3 class="text-lg font-semibold text-white">Edit Device</h3>
-                    <button onclick="closeModal('editDeviceModal')" class="text-gray-400 hover:text-white"><svg
-                            class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                d="M6 18L18 6M6 6l12 12"></path>
-                        </svg></button>
-                </div>
-                <div class="p-6 space-y-4">
-                    <div class="space-y-2">
-                        <label class="text-xs text-gray-400 uppercase font-semibold">Device Name</label>
-                        <input type="text" id="editDeviceName" class="input-glass w-full">
-                    </div>
-                    <div class="grid grid-cols-3 gap-4">
-                        <div class="col-span-2 space-y-2">
-                            <label class="text-xs text-gray-400 uppercase font-semibold">IP Address</label>
-                            <input type="text" id="editDeviceIP" class="input-glass w-full">
-                        </div>
-                        <div class="space-y-2">
-                            <label class="text-xs text-gray-400 uppercase font-semibold">Port</label>
-                            <input type="number" id="editDevicePort" class="input-glass w-full">
-                        </div>
-                    </div>
-                </div>
-                <div class="p-6 border-t border-white/5 flex gap-3 bg-black/20">
-                    <button onclick="closeModal('editDeviceModal')" class="btn-secondary flex-1">Cancel</button>
-                    <button id="updateDeviceBtn" class="btn-primary flex-1">Save Changes</button>
-                </div>
-            </div>
+        <div class="grid-2-1">
+          <div class="field">
+            <label class="label" for="deviceIP">IP</label>
+            <input type="text" id="deviceIP" class="input mono" placeholder="192.168.1.101">
+          </div>
+          <div class="field">
+            <label class="label" for="devicePort">端口</label>
+            <input type="number" id="devicePort" class="input mono" value="6666">
+          </div>
         </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn" data-close="addDeviceModal">取消</button>
+        <button type="button" class="btn btn-primary" id="saveDeviceBtn">添加</button>
+      </div>
     </div>
+  </div>
 
-    <!-- Scan Modal -->
-    <div id="scanModal" class="fixed inset-0 z-50 hidden">
-        <div class="absolute inset-0 bg-black/60 backdrop-blur-sm" onclick="closeModal('scanModal')"></div>
-        <div class="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-full max-w-2xl p-4">
-            <div class="glass-card rounded-3xl border border-white/10 overflow-hidden shadow-2xl">
-                <div class="p-6 border-b border-white/5 flex justify-between items-center bg-white/5">
-                    <h3 class="text-lg font-semibold text-white">Device Discovery</h3>
-                    <button onclick="closeModal('scanModal')" class="text-gray-400 hover:text-white"><svg
-                            class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                d="M6 18L18 6M6 6l12 12"></path>
-                        </svg></button>
-                </div>
-                <div class="p-6 min-h-[300px]">
-                    <div id="scanResults" class="h-full">
-                        <!-- Content injected by JS -->
-                    </div>
-                </div>
-                <div class="p-6 border-t border-white/5 flex justify-end bg-black/20">
-                    <button onclick="closeModal('scanModal')" class="btn-secondary px-6">Close</button>
-                </div>
-            </div>
+  <!-- Edit Device Modal -->
+  <div id="editDeviceModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="editModalTitle">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="editModalTitle">编辑设备</h3>
+        <button type="button" class="btn-icon" data-close="editDeviceModal" aria-label="关闭">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="field">
+          <label class="label" for="editDeviceName">名称</label>
+          <input type="text" id="editDeviceName" class="input">
         </div>
+        <div class="grid-2-1">
+          <div class="field">
+            <label class="label" for="editDeviceIP">IP</label>
+            <input type="text" id="editDeviceIP" class="input mono">
+          </div>
+          <div class="field">
+            <label class="label" for="editDevicePort">端口</label>
+            <input type="number" id="editDevicePort" class="input mono">
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn" data-close="editDeviceModal">取消</button>
+        <button type="button" class="btn btn-primary" id="updateDeviceBtn">保存</button>
+      </div>
     </div>
+  </div>
 
-    <!-- Toast Container -->
-    <div id="toastContainer" class="fixed bottom-6 right-6 z-50 flex flex-col gap-3 pointer-events-none"></div>
+  <!-- Scan Modal -->
+  <div id="scanModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="scanModalTitle">
+    <div class="modal wide">
+      <div class="modal-header">
+        <h3 id="scanModalTitle">扫描设备</h3>
+        <button type="button" class="btn-icon" data-close="scanModal" aria-label="关闭">&times;</button>
+      </div>
+      <div class="modal-body" id="scanResults" style="min-height:160px;"></div>
+      <div class="modal-footer">
+        <button type="button" id="addAllScannedBtn" class="btn btn-primary hidden">全部添加</button>
+        <button type="button" class="btn" data-close="scanModal">关闭</button>
+      </div>
+    </div>
+  </div>
 
-    <script src="https://cdn.socket.io/4.5.4/socket.io.min.js"></script>
-    <script src="app.js"></script>
+  <div id="toastContainer" class="toast-container"></div>
+
+  <script src="https://cdn.socket.io/4.5.4/socket.io.min.js"></script>
+  <script src="app.js"></script>
 </body>
 
 </html>

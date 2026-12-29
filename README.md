@@ -1,161 +1,79 @@
-# UDP Sound Transmission Project
+# SoundStream / 拾聪 EMBRACING Stage Box v0.2
 
-This project demonstrates how to transmit audio data from a computer to a ESP32S3 over UDP using Wi-Fi. The project consists of two components: a device-side firmware written in Arduino and a Python script for capturing and sending audio data from the computer. The firmware connects to a Wi-Fi network and listens for incoming UDP audio packets, while the Python script captures system audio and sends it to the device in real-time.
+把电脑上的音乐、视频或麦克风声音，通过 Wi-Fi UDP 实时送到 ESP32-S3 振动背心。
 
----
+项目包含：
+- PC 端 Python 服务：音频采集、UDP 发送、设备发现、Flask + Socket.IO Web 控制端（默认 `http://localhost:6001`）
+- ESP32-S3 固件：
+  - **V1 单路全频**：1 个 I2S + 1 个 MAX98357A
+  - **V2 三路分频**：2 个 I2S + 3 个 MAX98357A（胸部低频、左右肩高频立体声）
+  - 支持 NVS 保存 Wi-Fi 与 `Vest-Setup-XXXX` 热点配网，换 Wi-Fi 无需重新烧录
+- 辅助固件：震动测试固件、蓝牙 A2DP 单机固件（初代 ESP32）
 
-## Features
+## 文档
 
-- **Device-side Firmware**:
-  - Connects to a Wi-Fi network using a specified `SSID` and `password`.
-  - Listens for incoming UDP packets on a specified port.
-  - Processes the received audio data (can be extended for real-time playback or effects).
+- [FLASHING.md](FLASHING.md) — 烧录、接线、配网、验证与排错指南
+- [ARCHITECTURE.md](ARCHITECTURE.md) — 项目架构、协议、音频链路与稳定性设计
+- [README_3AMP.md](README_3AMP.md) — V2 三路分频版接线与功能说明
+- [README_BLUETOOTH.md](README_BLUETOOTH.md) — 蓝牙单机固件说明
+- [agent.md](agent.md) — 开发/代理速查
 
-- **Python Client**:
-  - Captures system audio using the `PyAudio` library.
-  - Streams audio data to the device over UDP.
-  - Handles packet acknowledgment and retransmission in case of network delays or timeouts.
-  - Optional desktop GUI (`sound_gui.py`) for easy configuration and control.
+## 快速开始
 
----
+### 启动 PC 端服务
 
-## Getting Started
+Windows 可双击 `start_web.bat`，或手动运行：
 
-### Prerequisites
+```bash
+pip install -r requirements.txt
+python web_sender.py
+```
 
-#### Device Firmware:
-- An ESP32 or similar microcontroller with I2S support.
-- Arduino IDE with the ESP32 board support package installed.
-- A Wi-Fi network with credentials (SSID and password).
-- An on-board LED (if applicable, for testing functionality).
+浏览器打开 `http://localhost:6001`。
 
-#### Python Script / GUI:
-- Python 3.x installed on your computer.
-- Required Python libraries:
-  - `pyaudio`
-  - `socket`
-  - `datetime`
-- A microphone or audio input device.
+### 烧录背心
 
-For the GUI build on macOS you also need:
-- `PySimpleGUI`
-- `numpy`
-- `pyinstaller`
-- PortAudio (for PyAudio). On macOS via Homebrew: `brew install portaudio` if needed.
+```bat
+:: V1 单路固件
+upload_vest.bat COM6
 
----
+:: V2 三路分频固件
+upload_vest.bat COM6 3amp
 
-### Setup Instructions
+:: 震动测试固件（无需 Wi-Fi）
+upload_vest.bat COM6 test
+```
 
-#### 1. Device-Side Firmware
+首次使用可参考 `include/receiver_config_example.h` 创建 `include/receiver_config.h`；
+`receiver_config.h` 含本机凭据与引脚配置，已被 git 忽略。
 
-1. Install the Arduino IDE along with the ESP32 board support package.
-2. Connect your ESP32 to your computer and load the firmware sketch.
-3. In the firmware, replace the placeholders in receiver_config_example.h for `ssid` and `password` with your Wi-Fi credentials. Create a receiver_config.h with real values.
-4. Compile, and upload the firmware to the ESP32.
-5. Open the Serial Monitor to check the connection status. Once the ESP32 connects to Wi-Fi, it will listen for UDP packets on the specified port.
+### 配网
 
-#### 2. Python Script (CLI) or GUI
+设备没有保存 Wi-Fi 或连接失败时，会自动开启热点 `Vest-Setup-XXXX`。
+手机/电脑连接该热点后访问 `http://192.168.4.1/`，选择 2.4GHz Wi-Fi 并保存密码即可。
 
-1. Install the required Python libraries:
+## 目录结构
 
-   ```bash
-   pip install -r requirements.txt
-   ```
+| 路径 | 说明 |
+|------|------|
+| `sound_sender.py` | 音频采集、发送、ACK/RTT、设备发现、配置持久化、CLI |
+| `web_sender.py` | Flask + Socket.IO Web 服务、API、频谱计算、分频与能力判断 |
+| `static/` | 单页 Web UI（HTML/CSS/JS）及品牌素材 |
+| `src/main.cpp` | V1/V2 主固件（Wi-Fi 配网、I2S、分频、UDP、LED、播放任务） |
+| `src/vibration_test.cpp` | 震动硬件测试固件 |
+| `src/bluetooth_headset.cpp` | 蓝牙 A2DP 固件（仅经典 ESP32） |
+| `platformio.ini` | PlatformIO 编译环境 |
+| `include/receiver_config_example.h` | 固件配置模板 |
+| `upload_vest.bat` | Windows 一键编译烧录脚本 |
+| `sender_config.json` | PC 端持久化配置 |
 
-2. Open the Python script and replace the `DEVICE_SERVER_IP` and `DEVICE_SERVER_PORT` values with the IP address and port of your ESP32 device.
+## 版本与能力识别
 
-3. CLI: Run the script to start capturing and streaming audio:
+固件在发现广播和 ACK 中携带版本信息：
 
-   ```bash
-   python3 sound_sender.py
+- `V1`：`CLASSIC`
+- `V2`：`3AMP` + `CROSSOVER`
+- 固件版本：`FIRMWARE_VERSION`（默认 `0.3`）
 
-4. GUI: Launch the desktop app (TODO):
-
-   ```bash
-   python3 sound_gui.py
-   ```
-
-5. GUI Packaging for macOS (TODO):
-
-   ```bash
-   chmod +x build_mac.sh
-   ./build_mac.sh
-   ```
-
-   The built app will be available at `dist/SoundStream.app`. On first run, macOS may ask for Microphone permission.
-   ```
-
-4. The script will begin streaming audio data to the ESP32. Check the Serial Monitor on the ESP32 for any received audio data logs.
-
----
-
-### Usage
-
-1. Power on the ESP32 and ensure it connects to the specified Wi-Fi network.
-2. Run the Python script on your computer to stream audio data.
-3. Monitor the ESP32's Serial Output to confirm it is receiving the audio data.
-
-## Configuration
-
-- **ESP32 Configuration**:
-  - Update the `ssid` and `password` in the `keys.h` file with your Wi-Fi credentials.
-  - Update the `PORT` value if necessary.
-
-- **Python Script Configuration**:
-  - Update `DEVICE_SERVER_IP` with the IP address of your ESP32.
-  - Update `DEVICE_SERVER_PORT` with the port number the ESP32 is listening on.
-
----
-
-## Dependencies
-
-### Device-Side:
-- ESP32 board library for Arduino.
-- LED strip library (if applicable).
-
-### Python-Side:
-- `pyaudio`: To capture system audio input.
-- `socket`: For UDP communication.
-- `datetime`: For logging timestamps.
-
----
-
-## Troubleshooting
-
-- **ESP32 does not connect to Wi-Fi**:
-  - Verify your Wi-Fi credentials in `keys.h`.
-  - Check if the Wi-Fi network is operational and within range.
-
-- **No audio received on ESP32**:
-  - Ensure the IP address and port in the Python script match the ESP32's settings.
-  - Check for UDP packet logs in the ESP32 Serial Monitor.
-  - Verify your computer and ESP32 are on the same Wi-Fi network.
-
-- **Audio quality issues**:
-  - Reduce the `CHUNK` size in the Python script for smaller UDP packets.
-  - Check the i2s buffer for latency test.
-  - Ensure your network has low latency and sufficient bandwidth.
-
----
-
-## Future Improvements
-
-- Build the UI!
-- Device discovery protocol...
-- Implement error correction or retransmission for lost packets.
-- Add UDP reliability layer.
-- Extend the firmware to control an LED strip synchronized with the audio data.
-- Add support for multiple audio channels, better sample rates/ codec. Maybe adaptive.
-
----
-
-## License
-
-This project is licensed under the MIT License. See the `LICENSE` file for details.
-
----
-
-## Acknowledgments
-
-- [PyAudio Library](https://pypi.org/project/PyAudio/)
+Web 端设备卡片会显示 `V1` / `V2` 小标签和固件版本（如 `v0.3`）；
+分频开关仅在连接 V2 背心时可用。

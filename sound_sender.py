@@ -1,17 +1,40 @@
 #! env python3
 
 import socket
+import select
 import datetime
-import pyaudio
 import threading
-from queue import Queue, Full
+import copy
+import ipaddress
+import math
+from queue import Queue, Full, Empty
 import time
 from collections import deque
-import numpy as np
 import sys
 import json
-import curses
 import os
+
+try:
+    import curses
+except ImportError:
+    curses = None
+
+try:
+    import pyaudio
+except ImportError:
+    pyaudio = None
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
+
+try:
+    import soundcard as sc
+except ImportError:
+    sc = None
+
+LOOPBACK_INDEX_BASE = 10000
 
 # Configuration file path
 CONFIG_FILE = 'sender_config.json'
@@ -27,22 +50,21 @@ DEFAULT_CONFIG = {
         "channels": 1,
         "rate": 8000,
         "chunk": 256,
+        "packet_bytes": 512,
         "volume_factor": 2.0,
+        "muted": False,
+        "crossover_enabled": False,
+        "crossover_freq": 220,
         "audio_source": "blackhole",
+        "last_audio_device_name": "",
         "exception_on_overflow": False
     },
     "network": {
-        "socket_timeout": 0.01,
-        "ack_timeout": 0.01,
+        "socket_timeout": 0.05,
+        "ack_timeout": 0.05,
         "queue_maxsize": 4
     },
-    "devices": [
-        {
-            "name": "Device1",
-            "ip": "192.168.31.203",
-            "port": 6666
-        }
-    ],
+    "devices": [],
     "logging": {
         "max_messages": 1000,
         "log_to_file": False,
@@ -50,44 +72,122 @@ DEFAULT_CONFIG = {
     },
     "ui": {
         "refresh_rate": 30,
-        "enable_colors": True
+        "enable_colors": True,
+        "setup_completed": False
     }
 }
 
+def deep_merge_config(base, override):
+    """Recursively merge override dict into a deep copy of base."""
+    merged = copy.deepcopy(base)
+    if not isinstance(override, dict):
+        return merged
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = deep_merge_config(merged[key], value)
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+def sanitize_config(cfg):
+    """Clamp and normalize critical configuration values."""
+    audio_cfg = cfg.setdefault('audio', {})
+    audio_cfg['rate'] = max(4000, int(audio_cfg.get('rate', 8000)))
+    audio_cfg['chunk'] = max(32, int(audio_cfg.get('chunk', 256)))
+
+    packet_bytes = max(64, int(audio_cfg.get('packet_bytes', 512)))
+    # Align to 4-byte stereo 16-bit frame boundary
+    packet_bytes = (packet_bytes // 4) * 4
+    audio_cfg['packet_bytes'] = max(4, packet_bytes)
+
+    volume = float(audio_cfg.get('volume_factor', 2.0))
+    audio_cfg['volume_factor'] = max(0.0, min(4.0, volume))
+    audio_cfg['muted'] = bool(audio_cfg.get('muted', False))
+    audio_cfg['crossover_enabled'] = bool(audio_cfg.get('crossover_enabled', False))
+    crossover_freq = int(audio_cfg.get('crossover_freq', 220))
+    max_freq = max(100, audio_cfg['rate'] // 2 - 100)
+    audio_cfg['crossover_freq'] = max(60, min(max_freq, crossover_freq))
+    audio_cfg['last_audio_device_name'] = str(audio_cfg.get('last_audio_device_name', ''))
+
+    net_cfg = cfg.setdefault('network', {})
+    net_cfg['socket_timeout'] = max(0.0, float(net_cfg.get('socket_timeout', 0.05)))
+    net_cfg['ack_timeout'] = max(0.0, float(net_cfg.get('ack_timeout', 0.05)))
+    net_cfg['queue_maxsize'] = max(1, int(net_cfg.get('queue_maxsize', 4)))
+
+    if not isinstance(cfg.get('devices'), list):
+        cfg['devices'] = []
+    return cfg
+
+def validate_device(device):
+    """Validate a device entry dict. Returns (clean_device, error_message)."""
+    if not isinstance(device, dict):
+        return None, "Device payload must be an object"
+    name = str(device.get('name', '')).strip()
+    ip_str = str(device.get('ip', '')).strip()
+    if not name:
+        return None, "Device name cannot be empty"
+    try:
+        ipaddress.IPv4Address(ip_str)
+    except ValueError:
+        return None, f"Invalid IPv4 address: {ip_str}"
+    try:
+        port = int(device.get('port'))
+    except (TypeError, ValueError):
+        return None, "Port must be an integer"
+    if not 1 <= port <= 65535:
+        return None, "Port must be between 1 and 65535"
+    clean = {'name': name, 'ip': ip_str, 'port': port}
+    firmware = str(device.get('firmware', '')).strip().lower()
+    if firmware:
+        clean['firmware'] = firmware
+    firmware_version = str(device.get('firmware_version', '')).strip()
+    if firmware_version:
+        clean['firmware_version'] = firmware_version
+    if 'capabilities' in device:
+        raw_caps = device.get('capabilities')
+        if isinstance(raw_caps, str):
+            raw_caps = raw_caps.split(',')
+        if isinstance(raw_caps, (list, tuple)):
+            clean['capabilities'] = [str(c).strip().lower() for c in raw_caps if str(c).strip()]
+    if 'crossover_supported' in device:
+        clean['crossover_supported'] = bool(device.get('crossover_supported'))
+    elif 'capabilities' in clean:
+        clean['crossover_supported'] = 'crossover' in clean['capabilities']
+    return clean, None
+
 def load_config():
-    """Load configuration from JSON file"""
+    """Load configuration from JSON file with deep merge and validation."""
     if os.path.exists(CONFIG_FILE):
         try:
-            with open(CONFIG_FILE, 'r') as f:
-                config = json.load(f)
-                # Deep merge with default config to ensure all keys exist
-                merged_config = DEFAULT_CONFIG.copy()
-                # Deep merge nested dictionaries
-                for key in config:
-                    if isinstance(config[key], dict) and key in merged_config and isinstance(merged_config[key], dict):
-                        # Merge nested dictionary
-                        merged_config[key] = {**merged_config[key], **config[key]}
-                    else:
-                        # Overwrite non-dict values or new keys
-                        merged_config[key] = config[key]
-                return merged_config
+            with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
+                loaded = json.load(f)
+            return sanitize_config(deep_merge_config(DEFAULT_CONFIG, loaded))
         except Exception as e:
             print(f"Error loading config file: {e}")
             print("Using default configuration")
-            return DEFAULT_CONFIG
+            return sanitize_config(copy.deepcopy(DEFAULT_CONFIG))
     else:
-        # Create default config file
-        save_config(DEFAULT_CONFIG)
-        return DEFAULT_CONFIG
+        default_cfg = sanitize_config(copy.deepcopy(DEFAULT_CONFIG))
+        save_config(default_cfg)
+        return default_cfg
 
-def save_config(config):
-    """Save configuration to JSON file"""
+def save_config(cfg):
+    """Atomically save configuration to JSON file."""
+    tmp_file = f"{CONFIG_FILE}.tmp"
     try:
-        with open(CONFIG_FILE, 'w') as f:
-            json.dump(config, f, indent=2)
+        with open(tmp_file, 'w', encoding='utf-8') as f:
+            json.dump(cfg, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_file, CONFIG_FILE)
         return True
     except Exception as e:
         print(f"Error saving config file: {e}")
+        try:
+            if os.path.exists(tmp_file):
+                os.remove(tmp_file)
+        except OSError:
+            pass
         return False
 
 # Load configuration
@@ -95,12 +195,17 @@ config = load_config()
 
 # Extract configuration values
 DEVICES = config['devices']
-FORMAT = getattr(pyaudio, config['audio']['format'], pyaudio.paInt16)
+FORMAT = getattr(pyaudio, config['audio']['format'], pyaudio.paInt16) if pyaudio else None
 CHANNELS = config['audio']['channels']
 RATE = config['audio']['rate']
 CHUNK = config['audio']['chunk']
+PACKET_BYTES = config['audio']['packet_bytes']
 VOLUME_FACTOR = config['audio']['volume_factor']
+MUTED = config['audio']['muted']
+CROSSOVER_ENABLED = config['audio']['crossover_enabled']
+CROSSOVER_FREQ = config['audio']['crossover_freq']
 AUDIO_SOURCE = config['audio']['audio_source']
+LAST_AUDIO_DEVICE_NAME = config['audio']['last_audio_device_name']
 EXCEPTION_ON_OVERFLOW = config['audio']['exception_on_overflow']
 
 SOCKET_TIMEOUT = config['network']['socket_timeout']
@@ -114,6 +219,42 @@ LOG_FILE_PATH = config['logging']['log_file_path']
 UI_REFRESH_RATE = config['ui']['refresh_rate']
 UI_ENABLE_COLORS = config['ui']['enable_colors']
 
+def sync_globals_from_config():
+    """Refresh module-level globals after config changes."""
+    global DEVICES, FORMAT, CHANNELS, RATE, CHUNK, PACKET_BYTES
+    global VOLUME_FACTOR, MUTED, CROSSOVER_ENABLED, CROSSOVER_FREQ
+    global AUDIO_SOURCE, LAST_AUDIO_DEVICE_NAME, EXCEPTION_ON_OVERFLOW
+    global SOCKET_TIMEOUT, ACK_TIMEOUT, QUEUE_MAXSIZE
+    global LOG_MAX_MESSAGES, LOG_TO_FILE, LOG_FILE_PATH
+    global UI_REFRESH_RATE, UI_ENABLE_COLORS
+
+    sanitize_config(config)
+    DEVICES = config['devices']
+    if pyaudio:
+        FORMAT = getattr(pyaudio, config['audio']['format'], pyaudio.paInt16)
+    CHANNELS = config['audio']['channels']
+    RATE = config['audio']['rate']
+    CHUNK = config['audio']['chunk']
+    PACKET_BYTES = config['audio']['packet_bytes']
+    VOLUME_FACTOR = config['audio']['volume_factor']
+    MUTED = config['audio']['muted']
+    CROSSOVER_ENABLED = config['audio']['crossover_enabled']
+    CROSSOVER_FREQ = config['audio']['crossover_freq']
+    AUDIO_SOURCE = config['audio']['audio_source']
+    LAST_AUDIO_DEVICE_NAME = config['audio']['last_audio_device_name']
+    EXCEPTION_ON_OVERFLOW = config['audio']['exception_on_overflow']
+
+    SOCKET_TIMEOUT = config['network']['socket_timeout']
+    ACK_TIMEOUT = config['network']['ack_timeout']
+    QUEUE_MAXSIZE = config['network']['queue_maxsize']
+
+    LOG_MAX_MESSAGES = config['logging']['max_messages']
+    LOG_TO_FILE = config['logging']['log_to_file']
+    LOG_FILE_PATH = config['logging']['log_file_path']
+
+    UI_REFRESH_RATE = config['ui']['refresh_rate']
+    UI_ENABLE_COLORS = config['ui']['enable_colors']
+
 # Update log messages deque with configured max size
 log_messages = deque(maxlen=LOG_MAX_MESSAGES)
 
@@ -121,11 +262,255 @@ log_messages = deque(maxlen=LOG_MAX_MESSAGES)
 device_queues = {}
 device_sockets = {}
 device_threads = {}
+device_stats = {}
+stats_lock = threading.Lock()
 stop_threads = False
 
 # Device Discovery Configuration
 DISCOVERY_PORT = 6667
-DISCOVERY_TIMEOUT = 3.0  # Timeout in seconds for discovery scan
+CONTROL_PORT = 6669      # Firmware feature control (crossover on/off)
+DISCOVERY_TIMEOUT = 2.5  # Single-socket discovery window in seconds
+
+
+def send_device_crossover_control(device, enabled):
+    """Send the runtime crossover command to a 3-amplifier firmware device."""
+    payload = b"CROSSOVER|1" if enabled else b"CROSSOVER|0"
+    sock = None
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.sendto(payload, (device['ip'], CONTROL_PORT))
+    except OSError:
+        pass
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+def _new_device_stat(name):
+    return {
+        'name': name,
+        'status': 'waiting',
+        'packets_sent': 0,
+        'packets_acked': 0,
+        'packets_dropped': 0,
+        'consecutive_timeouts': 0,
+        'last_ack_time': None,
+        'last_rtt_ms': None,
+        'avg_rtt_ms': None,
+        'last_error': None,
+        'last_drop_time': 0.0,
+        # Rolling 5-second link quality window
+        'window_start': time.time(),
+        'window_sent': 0,
+        'window_acked': 0,
+        'window_loss_pct': 0.0,
+        # Firmware identity / capabilities learned from ACK payload
+        'firmware': None,
+        'firmware_version': '',
+        'capabilities': [],
+        'crossover_supported': False,
+    }
+
+def reset_device_stats(devices=None):
+    """Initialize structured stats for configured devices."""
+    target_devices = DEVICES if devices is None else devices
+    with stats_lock:
+        device_stats.clear()
+        for dev in target_devices:
+            device_stats[dev['name']] = _new_device_stat(dev['name'])
+
+def get_device_stats(is_streaming=True):
+    """Return a JSON-serializable snapshot of per-device link metrics."""
+    now = time.time()
+    snapshot = {}
+    with stats_lock:
+        for dev in DEVICES:
+            name = dev['name']
+            st = device_stats.get(name)
+            if st is None:
+                st = _new_device_stat(name)
+            q = device_queues.get(name)
+            queue_size = q.qsize() if q is not None else 0
+
+            status = st['status']
+            last_ack_age_ms = None
+            if st['last_ack_time'] is not None:
+                last_ack_age_ms = round((now - st['last_ack_time']) * 1000.0, 1)
+
+            if not is_streaming:
+                status = 'ready'
+            elif st['last_ack_time'] is not None and (now - st['last_ack_time']) > 3.0:
+                status = 'timeout'
+            elif st['consecutive_timeouts'] >= 3 and (st['last_ack_time'] is None or (now - st['last_ack_time']) > 1.5):
+                status = 'timeout'
+            elif now - st['last_drop_time'] < 1.5 and st['packets_dropped'] > 0:
+                status = 'buffer_full'
+            elif st['packets_sent'] == 0:
+                status = 'waiting'
+            elif st['last_ack_time'] is None:
+                status = 'waiting'
+            else:
+                status = 'connected'
+
+            if status != 'connected':
+                st['avg_rtt_ms'] = None
+            st['status'] = status
+
+            # Rolling 5-second loss: one dropped packet no longer shows up as
+            # >1% loss in a tiny 1-second window, while sustained loss still shows.
+            if now - st.get('window_start', now) >= 5.0:
+                win_sent = st.get('window_sent', 0)
+                win_acked = st.get('window_acked', 0)
+                if win_sent >= 10:
+                    win_loss = ((win_sent - win_acked) / win_sent) * 100.0
+                    st['window_loss_pct'] = round(max(0.0, min(100.0, win_loss)), 1)
+                else:
+                    st['window_loss_pct'] = 0.0
+                st['window_sent'] = 0
+                st['window_acked'] = 0
+                st['window_start'] = now
+
+            sent = st['packets_sent']
+            acked = st['packets_acked']
+            loss_pct = st.get('window_loss_pct', 0.0)
+
+            snapshot[name] = {
+                'name': name,
+                'status': status,
+                'packets_sent': sent,
+                'packets_acked': acked,
+                'packets_dropped': st['packets_dropped'],
+                'loss_pct': max(0.0, min(100.0, loss_pct)),
+                'last_rtt_ms': round(st['last_rtt_ms'], 1) if st['last_rtt_ms'] is not None else None,
+                'avg_rtt_ms': round(st['avg_rtt_ms'], 1) if st['avg_rtt_ms'] is not None else None,
+                'last_ack_age_ms': last_ack_age_ms,
+                'queue_size': queue_size,
+                'last_error': st['last_error'],
+                'firmware': st.get('firmware'),
+                'firmware_version': st.get('firmware_version') or '',
+                'capabilities': list(st.get('capabilities') or []),
+                'crossover_supported': bool(st.get('crossover_supported', False)),
+            }
+    return snapshot
+
+class CrossoverState:
+    """Persistent state for 2nd-order complementary RC crossover (L=low, R=high)."""
+    def __init__(self):
+        self.lp1 = 0.0
+        self.lp2 = 0.0
+
+    def reset(self):
+        self.lp1 = 0.0
+        self.lp2 = 0.0
+
+def process_audio_chunk(
+    audio_bytes,
+    sample_rate=None,
+    volume_factor=None,
+    muted=None,
+    crossover_enabled=None,
+    crossover_freq=None,
+    filter_state=None,
+):
+    """Convert mono int16 PCM bytes to stereo int16 PCM bytes with gain/mute/optional crossover.
+
+    Returns (stereo_bytes, metrics_dict).
+    """
+    if np is None:
+        raise RuntimeError("numpy is required for audio processing")
+
+    rate = RATE if sample_rate is None else sample_rate
+    vol = VOLUME_FACTOR if volume_factor is None else volume_factor
+    is_muted = MUTED if muted is None else muted
+    use_crossover = CROSSOVER_ENABLED if crossover_enabled is None else crossover_enabled
+    cutoff = CROSSOVER_FREQ if crossover_freq is None else crossover_freq
+
+    audio_array = np.frombuffer(audio_bytes, dtype=np.int16)
+    num_samples = audio_array.size
+    if num_samples == 0:
+        return b'', {'rms': 0.0, 'peak': 0.0, 'low_rms': 0.0, 'high_rms': 0.0, 'values': []}
+
+    mono_f = audio_array.astype(np.float32)
+    rms = float(min(np.sqrt(np.mean(mono_f ** 2)) / 32768.0, 1.0))
+    peak = float(min(np.abs(mono_f).max() / 32768.0, 1.0))
+
+    def _downsample_signed(arr, target=128):
+        if arr.size <= target:
+            return arr.tolist()
+        idx = np.linspace(0, arr.size - 1, target).astype(np.int32)
+        return arr[idx].tolist()
+
+    if is_muted or vol == 0.0:
+        stereo = np.zeros(num_samples * 2, dtype=np.int16)
+        return stereo.tobytes(), {
+            'rms': rms,
+            'peak': peak,
+            'out_rms': 0.0,
+            'out_peak': 0.0,
+            'low_rms': 0.0,
+            'high_rms': 0.0,
+            'crossover': bool(use_crossover),
+            'values': _downsample_signed(audio_array, 128),
+        }
+
+    scaled = mono_f * float(vol)
+
+    if use_crossover and rate > 0:
+        if filter_state is None:
+            filter_state = CrossoverState()
+        cutoff = max(60.0, min(float(cutoff), rate * 0.45))
+        dt = 1.0 / float(rate)
+        rc = 1.0 / (2.0 * math.pi * cutoff)
+        alpha = dt / (rc + dt)
+
+        lp1 = filter_state.lp1
+        lp2 = filter_state.lp2
+        left_list = [0.0] * num_samples
+        right_list = [0.0] * num_samples
+        for i, sample in enumerate(scaled.tolist()):
+            lp1 += alpha * (sample - lp1)
+            lp2 += alpha * (lp1 - lp2)
+            left_list[i] = lp2
+            right_list[i] = sample - lp2
+        filter_state.lp1 = lp1
+        filter_state.lp2 = lp2
+
+        left = np.array(left_list, dtype=np.float32)
+        right = np.array(right_list, dtype=np.float32)
+        left_clipped = np.clip(left, -32768.0, 32767.0).astype(np.int16)
+        right_clipped = np.clip(right, -32768.0, 32767.0).astype(np.int16)
+
+        stereo = np.empty(num_samples * 2, dtype=np.int16)
+        stereo[0::2] = left_clipped   # Left channel: low frequency (chest)
+        stereo[1::2] = right_clipped  # Right channel: mid/high frequency (clavicle)
+
+        combined_clipped = np.clip(left + right, -32768.0, 32767.0).astype(np.int16)
+        out_rms = float(min(np.sqrt(np.mean(combined_clipped.astype(np.float32) ** 2)) / 32768.0, 1.0))
+        out_peak = float(min(np.abs(combined_clipped.astype(np.float32)).max() / 32768.0, 1.0))
+        low_rms = float(min(np.sqrt(np.mean(left_clipped.astype(np.float32) ** 2)) / 32768.0, 1.0))
+        high_rms = float(min(np.sqrt(np.mean(right_clipped.astype(np.float32) ** 2)) / 32768.0, 1.0))
+        display_arr = combined_clipped
+    else:
+        clipped = np.clip(scaled, -32768.0, 32767.0).astype(np.int16)
+        stereo = np.repeat(clipped, 2)
+        out_rms = float(min(np.sqrt(np.mean(clipped.astype(np.float32) ** 2)) / 32768.0, 1.0))
+        out_peak = float(min(np.abs(clipped.astype(np.float32)).max() / 32768.0, 1.0))
+        low_rms = out_rms
+        high_rms = out_rms
+        display_arr = clipped
+
+    return stereo.tobytes(), {
+        'rms': rms,
+        'peak': peak,
+        'out_rms': out_rms,
+        'out_peak': out_peak,
+        'low_rms': low_rms,
+        'high_rms': high_rms,
+        'crossover': bool(use_crossover),
+        'values': _downsample_signed(display_arr, 128),
+    }
 
 def log_message(msg):
     """Add a message to the log with timestamp"""
@@ -137,64 +522,323 @@ def log_message(msg):
     # Optionally log to file
     if LOG_TO_FILE:
         try:
-            with open(LOG_FILE_PATH, 'a') as f:
+            with open(LOG_FILE_PATH, 'a', encoding='utf-8') as f:
                 f.write(log_entry + '\n')
         except Exception:
             pass  # Silently fail if file logging fails
 
 def device_sender_thread(device):
-    """Thread function to handle sending data to a specific device"""
+    """Thread function to send UDP audio packets and track non-blocking ACKs/RTT."""
+    device_name = device['name']
+    target = (device['ip'], device['port'])
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.settimeout(SOCKET_TIMEOUT)
-    device_sockets[device['name']] = sock
-    
-    while not stop_threads:
-        try:
-            chunk = device_queues[device['name']].get(timeout=1.0)
+    sock.setblocking(False)
+    device_sockets[device_name] = sock
+
+    with stats_lock:
+        device_stats.setdefault(device_name, _new_device_stat(device_name))
+
+    pending_acks = deque(maxlen=64)
+    last_reported_status = None
+    ack_expiry_s = max(ACK_TIMEOUT * 10.0, 0.5)
+    last_control_sent = 0.0
+
+    def send_control_if_due(force=False):
+        nonlocal last_control_sent
+        now_ctrl = time.time()
+        if force or (now_ctrl - last_control_sent) >= 1.0:
+            last_control_sent = now_ctrl
+            send_device_crossover_control(device, CROSSOVER_ENABLED)
+
+    def drain_acks():
+        nonlocal last_reported_status
+        now_perf = time.perf_counter()
+        while True:
+            try:
+                _data, pair_addr = sock.recvfrom(64)
+            except (BlockingIOError, InterruptedError, socket.timeout):
+                break
+            except OSError:
+                break
+
+            if pair_addr[0] != device['ip']:
+                continue
+
+            # Parse extended ACK ("OK|3AMP|CROSSOVER"); legacy firmware sends just "OK"
+            ack_text = _data.decode('utf-8', errors='ignore').strip() if isinstance(_data, (bytes, bytearray)) else str(_data).strip()
+            ack_parts = ack_text.split('|')
+            firmware = ack_parts[1].strip().lower() if len(ack_parts) >= 2 and ack_parts[1].strip() else 'classic'
+            capabilities = []
+            if len(ack_parts) >= 3 and ack_parts[2].strip():
+                capabilities = [c.strip().lower() for c in ack_parts[2].split(',') if c.strip()]
+            firmware_version = ack_parts[3].strip() if len(ack_parts) >= 4 else ''
+            crossover_supported = 'crossover' in capabilities
+
+            now_wall = time.time()
+            prev_ack_time = None
+            with stats_lock:
+                prev_st = device_stats.get(device_name)
+                if prev_st is not None:
+                    prev_ack_time = prev_st.get('last_ack_time')
+
+            # First ACK after an offline gap: the pending timestamps are from
+            # packets sent before the device came back. Matching them would
+            # inflate RTT by the whole outage; discard them instead.
+            reconnected = prev_ack_time is None or (now_wall - prev_ack_time) > 0.25
+            if reconnected:
+                pending_acks.clear()
+
+            # Drop expired timestamps before matching
+            while pending_acks and (now_perf - pending_acks[0]) > ack_expiry_s:
+                pending_acks.popleft()
+
+            rtt_ms = None
+            if pending_acks:
+                # Packets are paced (~1 in flight at a time), so the newest
+                # timestamp matches the ACK that just arrived. Using the oldest
+                # left stale lost-ACK timestamps in the queue forever, which
+                # made RTT creep from ~5ms to ~70ms over time.
+                sent_at = pending_acks.pop()
+                rtt_ms = max(0.0, (now_perf - sent_at) * 1000.0)
+
+            with stats_lock:
+                st = device_stats.setdefault(device_name, _new_device_stat(device_name))
+                if reconnected:
+                    # Start a clean link-quality window on reconnection so
+                    # packets sent while offline do not count as current loss.
+                    st['window_start'] = now_wall
+                    st['window_sent'] = 0
+                    st['window_acked'] = 0
+                    st['window_loss_pct'] = 0.0
+                st['packets_acked'] += 1
+                st['window_acked'] = st.get('window_acked', 0) + 1
+                st['consecutive_timeouts'] = 0
+                st['last_ack_time'] = now_wall
+                st['last_error'] = None
+                st['firmware'] = firmware
+                st['firmware_version'] = firmware_version
+                st['capabilities'] = capabilities
+                st['crossover_supported'] = crossover_supported
+                device['firmware'] = firmware
+                device['firmware_version'] = firmware_version
+                device['capabilities'] = capabilities
+                device['crossover_supported'] = crossover_supported
+                if st['status'] != 'connected':
+                    st['avg_rtt_ms'] = None
+                st['status'] = 'connected'
+                if rtt_ms is not None:
+                    st['last_rtt_ms'] = rtt_ms
+                    if st['avg_rtt_ms'] is None:
+                        st['avg_rtt_ms'] = rtt_ms
+                    else:
+                        st['avg_rtt_ms'] = st['avg_rtt_ms'] * 0.8 + rtt_ms * 0.2
+
+            if last_reported_status != 'connected':
+                last_reported_status = 'connected'
+                rtt_note = f" (RTT {rtt_ms:.1f} ms)" if rtt_ms is not None else ""
+                log_message(f"Device online: {device_name}{rtt_note}")
+
+        # Expire unacknowledged sends without blocking playback
+        expired = 0
+        while pending_acks and (now_perf - pending_acks[0]) > ack_expiry_s:
+            pending_acks.popleft()
+            expired += 1
+        if expired > 0:
+            became_timeout = False
+            now_expire = time.time()
+            with stats_lock:
+                st = device_stats.setdefault(device_name, _new_device_stat(device_name))
+                st['consecutive_timeouts'] += expired
+                ack_too_old = (st['last_ack_time'] is None or (now_expire - st['last_ack_time']) > 1.5)
+                if st['consecutive_timeouts'] >= 3 and ack_too_old and st['status'] != 'timeout':
+                    st['status'] = 'timeout'
+                    became_timeout = True
+            if became_timeout and last_reported_status != 'timeout':
+                last_reported_status = 'timeout'
+                log_message(f"No response from {device_name}")
+
+    q = device_queues.get(device_name)
+    next_send_time = time.perf_counter()
+    try:
+        send_control_if_due(force=True)
+        while not stop_threads and q is not None:
+            send_control_if_due()
+            chunk = None
+            try:
+                chunk = q.get_nowait()
+            except Empty:
+                # Wait briefly for either an outgoing chunk or an incoming ACK.
+                # The short select timeout keeps ACK/RTT measurement crisp
+                # (previously a 20 ms queue wait added up to ~20 ms of RTT).
+                try:
+                    select.select([sock], [], [], 0.003)
+                except (OSError, ValueError):
+                    time.sleep(0.003)
+                drain_acks()
+                continue
+
             if chunk is None:  # Sentinel value to stop the thread
                 break
-                
-            try:
-                ret = sock.sendto(chunk, (device['ip'], device['port']))
-                if ret < 0:
-                    log_message(f"Send error to {device['name']}")
-                    continue
-                    
-                # Try to receive acknowledgment
-                if ACK_TIMEOUT > 0:
-                    try:
-                        sock.settimeout(ACK_TIMEOUT)
-                        receive_data, pair_addr = sock.recvfrom(64)
-                        sock.settimeout(SOCKET_TIMEOUT)  # Reset to original timeout
-                        if pair_addr[0] == device['ip']:
-                            log_message(f"Received ACK from {device['name']}")
-                    except socket.timeout:
-                        log_message(f"No response from {device['name']}")
-                        sock.settimeout(SOCKET_TIMEOUT)  # Reset to original timeout
-                    
-            except Exception as e:
-                log_message(f"Error sending to {device['name']}: {e}")
-                
-        except Queue.Empty:
-            continue  # No data available, continue waiting
-            
-    sock.close()
 
-# Initialize PyAudio to capture system audio
-audio = pyaudio.PyAudio()
+            # Pace each packet by its own audio duration (e.g. 10ms low-latency
+            # loopback chunks or 16ms 512-byte packets) so the vest receives a
+            # smooth stream without bursts.
+            chunk_interval_s = max(0.002, (len(chunk) / 4.0) / max(1, RATE))
+            now = time.perf_counter()
+            if now < next_send_time:
+                while not stop_threads and time.perf_counter() < next_send_time:
+                    remaining = next_send_time - time.perf_counter()
+                    if remaining <= 0:
+                        break
+                    try:
+                        select.select([sock], [], [], min(remaining, 0.02))
+                    except (OSError, ValueError):
+                        time.sleep(min(remaining, 0.02))
+                    drain_acks()
+            elif now - next_send_time > 0.05:
+                # Resync after an idle gap rather than bursting to catch up.
+                next_send_time = now
+
+            # Drain any ACKs that arrived before sending the next packet
+            drain_acks()
+
+            try:
+                sent_perf = time.perf_counter()
+                sock.sendto(chunk, target)
+                pending_acks.append(sent_perf)
+                with stats_lock:
+                    st = device_stats.setdefault(device_name, _new_device_stat(device_name))
+                    st['packets_sent'] += 1
+                    st['window_sent'] = st.get('window_sent', 0) + 1
+            except BlockingIOError:
+                with stats_lock:
+                    st = device_stats.setdefault(device_name, _new_device_stat(device_name))
+                    st['packets_dropped'] += 1
+                    st['last_error'] = 'Send buffer full'
+            except Exception as e:
+                with stats_lock:
+                    st = device_stats.setdefault(device_name, _new_device_stat(device_name))
+                    st['last_error'] = str(e)
+                    st['status'] = 'error'
+                log_message(f"Error sending to {device_name}: {e}")
+
+            sent_now = time.perf_counter()
+            if sent_now - next_send_time > 0.05:
+                next_send_time = sent_now + chunk_interval_s
+            else:
+                next_send_time += chunk_interval_s
+            drain_acks()
+    finally:
+        drain_acks()
+        device_sockets.pop(device_name, None)
+        sock.close()
+
+# Lazy PyAudio initialization (avoids double init when imported by web_sender)
+audio = None
+
+def get_audio_instance():
+    """Return a shared PyAudio instance, initializing it lazily."""
+    global audio
+    if pyaudio is None:
+        raise RuntimeError("PyAudio is not installed")
+    if audio is None:
+        audio = pyaudio.PyAudio()
+    return audio
 
 def list_audio_devices():
-    """List all available audio input devices and their indices"""
+    """List audio inputs (PyAudio microphones + soundcard system loopback devices)."""
     devices = []
-    for i in range(audio.get_device_count()):
-        device_info = audio.get_device_info_by_index(i)
-        if device_info['maxInputChannels'] > 0:  # Only list input devices
-            devices.append({
-                'index': i,
-                'name': device_info['name'],
-                'is_virtual': 'Soundflower' in device_info['name'] or 'BlackHole' in device_info['name']
-            })
+    if pyaudio is not None:
+        try:
+            pa = get_audio_instance()
+            for i in range(pa.get_device_count()):
+                device_info = pa.get_device_info_by_index(i)
+                if device_info['maxInputChannels'] > 0:
+                    name = device_info['name']
+                    lower_name = name.lower()
+                    devices.append({
+                        'index': i,
+                        'name': name,
+                        'is_virtual': any(tok in lower_name for tok in ('soundflower', 'blackhole', 'vb-cable', 'cable output', 'loopback')),
+                        'is_loopback': False,
+                    })
+        except Exception:
+            pass
+
+    if sc is not None:
+        try:
+            loopbacks = sc.all_microphones(include_loopback=True)
+        except Exception:
+            loopbacks = []
+        idx = LOOPBACK_INDEX_BASE
+        for mic in loopbacks:
+            if getattr(mic, 'isloopback', False):
+                devices.append({
+                    'index': idx,
+                    'id': mic.id,
+                    'name': mic.name,
+                    'raw_name': mic.name,
+                    'is_virtual': True,
+                    'is_loopback': True,
+                })
+                idx += 1
     return devices
+
+
+class SoundCardLoopbackStream:
+    """PyAudio-like read() wrapper around soundcard WASAPI loopback recorder."""
+
+    def __init__(self, mic_id, rate, channels=1):
+        if sc is None:
+            raise RuntimeError("soundcard 未安装，无法使用系统扬声器回环")
+        if np is None:
+            raise RuntimeError("numpy 未安装，无法处理系统扬声器回环")
+        self.mic = sc.get_microphone(id=mic_id, include_loopback=True)
+        self.channels = channels
+        self.recorder = self.mic.recorder(samplerate=rate, channels=channels)
+        self.recorder.__enter__()
+
+    def _to_pcm_bytes(self, data):
+        if data is None or len(data) == 0:
+            return b''
+        if data.ndim > 1:
+            mono = data.mean(axis=1)
+        else:
+            mono = data
+        pcm = np.clip(mono * 32767.0, -32768, 32767).astype(np.int16)
+        return pcm.tobytes()
+
+    def read(self, frames, exception_on_overflow=False):
+        return self._to_pcm_bytes(self.recorder.record(numframes=frames))
+
+    def read_available(self):
+        """Return whatever WASAPI loopback has right now (lowest capture latency)."""
+        return self._to_pcm_bytes(self.recorder.record(numframes=None))
+
+    def stop_stream(self):
+        try:
+            self.recorder.__exit__(None, None, None)
+        except Exception:
+            pass
+
+    def close(self):
+        self.stop_stream()
+
+
+def open_audio_input_stream(device, rate, chunk, channels=1, py_audio_format=None):
+    """Open either a soundcard loopback stream or a PyAudio input stream."""
+    if device.get('is_loopback'):
+        return SoundCardLoopbackStream(device['id'], rate, channels)
+    pa = get_audio_instance()
+    fmt = py_audio_format if py_audio_format is not None else FORMAT
+    return pa.open(
+        format=fmt,
+        channels=channels,
+        rate=rate,
+        input=True,
+        input_device_index=device['index'],
+        frames_per_buffer=chunk,
+    )
 
 def select_audio_device():
     """Let user select the audio input device"""
@@ -271,21 +915,38 @@ device_index = None
 
 def send(data):
     total_len = len(data)
+    packet_size = max(4, (int(PACKET_BYTES) // 4) * 4)
     current_len = 0
 
     while current_len < total_len:
-        chunk = data[current_len:current_len + CHUNK]
-        log_message(f"Queuing chunk {current_len//CHUNK + 1}")
-        
-        # Queue the chunk for all devices
-        for device in DEVICES:
+        chunk = data[current_len:current_len + packet_size]
+        if len(chunk) % 4 != 0:
+            chunk = chunk[:(len(chunk) // 4) * 4]
+        if not chunk:
+            break
+
+        # Queue the chunk for all devices without stalling the capture loop
+        for device in list(DEVICES):
+            name = device['name']
+            q = device_queues.get(name)
+            if q is None:
+                continue
             try:
-                # Non-blocking put with timeout
-                device_queues[device['name']].put(chunk, timeout=0.1)
+                q.put_nowait(chunk)
             except Full:
-                log_message(f"Queue full for {device['name']}, dropping chunk")
-                
-        current_len += CHUNK
+                now = time.time()
+                should_log = False
+                with stats_lock:
+                    st = device_stats.setdefault(name, _new_device_stat(name))
+                    st['packets_dropped'] += 1
+                    if now - st['last_drop_time'] >= 1.0:
+                        should_log = True
+                    st['last_drop_time'] = now
+                    st['status'] = 'buffer_full'
+                if should_log:
+                    log_message(f"Queue full for {name}, dropping chunk")
+
+        current_len += packet_size
 
 def toggle_input_source(stdscr):
     """Toggle between BlackHole and Microphone input"""
@@ -604,20 +1265,27 @@ def edit_device(stdscr):
                     port_pos += 1
                 form_win.refresh()
             
+            changed = False
             if new_name:
                 device['name'] = new_name
+                changed = True
             if new_ip:
                 device['ip'] = new_ip
+                changed = True
             if new_port:
                 try:
-                    device['port'] = int(new_port)
-                    # Save configuration
-                    config['devices'] = DEVICES
-                    save_config(config)
+                    port_val = int(new_port)
+                    if not 1 <= port_val <= 65535:
+                        raise ValueError("out of range")
+                    device['port'] = port_val
+                    changed = True
                 except ValueError:
                     form_win.addstr(7, 2, "Invalid port number!", curses.color_pair(2))
                     form_win.refresh()
                     form_win.getch()
+            if changed:
+                config['devices'] = DEVICES
+                save_config(config)
     except (ValueError, curses.error):
         pass
     
@@ -713,180 +1381,162 @@ def get_arp_table():
             log_message(f"Error reading ARP table: {e}")
     return arp_entries
 
+def _parse_discovery_message(message):
+    """Parse 'SOUNDSTREAM_DISCOVERY|NAME|IP|PORT[|VARIANT|CAPS]' into a device dict."""
+    if not message.startswith("SOUNDSTREAM_DISCOVERY|"):
+        return None
+    parts = message.strip().split('|')
+    if len(parts) < 4:
+        return None
+    try:
+        device_name = parts[1].strip()
+        device_ip = parts[2].strip()
+        device_port = int(parts[3].strip())
+        if not device_name or not 1 <= device_port <= 65535:
+            return None
+        ipaddress.IPv4Address(device_ip)
+        firmware = 'classic'
+        capabilities = []
+        if len(parts) >= 5 and parts[4].strip():
+            firmware = parts[4].strip().lower()
+        if len(parts) >= 6 and parts[5].strip():
+            capabilities = [c.strip().lower() for c in parts[5].split(',') if c.strip()]
+        firmware_version = parts[6].strip() if len(parts) >= 7 else ''
+        return {
+            'name': device_name,
+            'ip': device_ip,
+            'port': device_port,
+            'firmware': firmware,
+            'firmware_version': firmware_version,
+            'capabilities': capabilities,
+            'crossover_supported': 'crossover' in capabilities,
+        }
+    except ValueError:
+        return None
+
 def discover_devices(update_animation_callback=None):
-    """Discover devices on the network using UDP broadcast
-    
-    Args:
-        update_animation_callback: Optional callback function(count, devices) to update animation during scan
-                                   Called with (count, devices_list) when devices are discovered
+    """Discover devices on the network using select() over request + broadcast sockets.
+
+    Uses an ephemeral-port socket for active requests (so direct replies never collide
+    with a local responder on Windows) plus an optional passive listener on DISCOVERY_PORT
+    for periodic heartbeats, all within a single timeout window.
     """
     discovered_devices = []
-    
+    seen_devices = set()
+    req_sock = None
+    bcast_sock = None
+
     try:
-        # Create UDP socket for discovery
-        discovery_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        discovery_sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        # Use shorter timeout for animation updates
-        discovery_sock.settimeout(0.5)  # 500ms timeout for responsive animation
-        
-        # Bind to any available port
-        discovery_sock.bind(('', 0))
-        
-        # Get local IP address to broadcast on the same subnet
+        req_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        req_sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        req_sock.bind(('', 0))
+        req_sock.setblocking(False)
+
+        sockets_to_poll = [req_sock]
+
         try:
-            # Connect to a remote address to determine local interface
+            bcast_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            bcast_sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            bcast_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            bcast_sock.bind(('', DISCOVERY_PORT))
+            bcast_sock.setblocking(False)
+            sockets_to_poll.append(bcast_sock)
+        except OSError:
+            if bcast_sock is not None:
+                try:
+                    bcast_sock.close()
+                except OSError:
+                    pass
+                bcast_sock = None
+
+        # Determine broadcast target(s); include 127.0.0.1 so local emulator always responds
+        targets = {'255.255.255.255', '127.0.0.1'}
+        try:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             s.connect(("8.8.8.8", 80))
             local_ip = s.getsockname()[0]
             s.close()
-            
-            # Extract subnet and create broadcast address
             ip_parts = local_ip.split('.')
-            broadcast_ip = '.'.join(ip_parts[:3]) + '.255'
+            if len(ip_parts) == 4:
+                targets.add('.'.join(ip_parts[:3]) + '.255')
         except Exception:
-            # Fallback to 255.255.255.255
-            broadcast_ip = '255.255.255.255'
-        
-        # Send discovery request
-        discovery_request = "SOUNDSTREAM_DISCOVERY_REQUEST"
-        discovery_sock.sendto(discovery_request.encode(), (broadcast_ip, DISCOVERY_PORT))
-        
-        # Listen for responses
+            pass
+
+        discovery_request = b"SOUNDSTREAM_DISCOVERY_REQUEST"
+
+        def send_requests():
+            for target_ip in targets:
+                try:
+                    req_sock.sendto(discovery_request, (target_ip, DISCOVERY_PORT))
+                except OSError:
+                    pass
+
+        send_requests()
         start_time = time.time()
-        seen_devices = set()  # Track by IP:PORT to avoid duplicates
-        last_animation_update = time.time()
-        
-        while time.time() - start_time < DISCOVERY_TIMEOUT:
-            try:
-                data, addr = discovery_sock.recvfrom(256)
-                message = data.decode('utf-8', errors='ignore')
-                
-                # Parse discovery response: "SOUNDSTREAM_DISCOVERY|DEVICE_NAME|IP|PORT"
-                if message.startswith("SOUNDSTREAM_DISCOVERY|"):
-                    parts = message.split('|')
-                    if len(parts) >= 4:
-                        device_name = parts[1]
-                        device_ip = parts[2]
-                        device_port = int(parts[3])
-                        
-                        # Check if we've already seen this device
-                        device_key = f"{device_ip}:{device_port}"
+        last_animation_update = start_time
+        last_request_retry = start_time
+
+        while True:
+            remaining = DISCOVERY_TIMEOUT - (time.time() - start_time)
+            if remaining <= 0:
+                break
+
+            now = time.time()
+            if now - last_request_retry >= 1.0:
+                send_requests()
+                last_request_retry = now
+
+            readable, _, _ = select.select(sockets_to_poll, [], [], min(0.25, remaining))
+            for sock in readable:
+                while True:
+                    try:
+                        data, _addr = sock.recvfrom(256)
+                    except (BlockingIOError, InterruptedError, OSError):
+                        break
+                    message = data.decode('utf-8', errors='ignore')
+                    device = _parse_discovery_message(message)
+                    if device:
+                        device_key = f"{device['ip']}:{device['port']}"
                         if device_key not in seen_devices:
                             seen_devices.add(device_key)
-                            discovered_devices.append({
-                                'name': device_name,
-                                'ip': device_ip,
-                                'port': device_port
-                            })
-                            # Update animation with discovered devices
+                            discovered_devices.append(device)
                             if update_animation_callback:
                                 try:
                                     update_animation_callback(len(discovered_devices), discovered_devices.copy())
-                                except:
-                                    # Fallback to count-only callback
+                                except TypeError:
                                     update_animation_callback(len(discovered_devices))
-            except socket.timeout:
-                # Update animation during timeout (waiting period)
-                current_time = time.time()
-                if update_animation_callback and (current_time - last_animation_update) >= 0.3:
-                    try:
-                        update_animation_callback(len(discovered_devices), discovered_devices.copy())
-                    except:
-                        update_animation_callback(len(discovered_devices))
-                    last_animation_update = current_time
-                # Check if we've exceeded total timeout
-                if time.time() - start_time >= DISCOVERY_TIMEOUT:
-                    break
-                continue
-            except Exception as e:
-                # Continue listening on error
-                continue
-        
-        discovery_sock.close()
-        
-        # Also listen for periodic broadcasts
-        discovery_listen_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        discovery_listen_sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        discovery_listen_sock.settimeout(0.5)  # 500ms timeout for responsive animation
-        discovery_listen_sock.bind(('', DISCOVERY_PORT))
-        
-        start_time = time.time()
-        last_animation_update = time.time()
-        while time.time() - start_time < DISCOVERY_TIMEOUT:
-            try:
-                data, addr = discovery_listen_sock.recvfrom(256)
-                message = data.decode('utf-8', errors='ignore')
-                
-                # Parse discovery broadcast: "SOUNDSTREAM_DISCOVERY|DEVICE_NAME|IP|PORT"
-                if message.startswith("SOUNDSTREAM_DISCOVERY|"):
-                    parts = message.split('|')
-                    if len(parts) >= 4:
-                        device_name = parts[1]
-                        device_ip = parts[2]
-                        device_port = int(parts[3])
-                        
-                        # Check if we've already seen this device
-                        device_key = f"{device_ip}:{device_port}"
-                        if device_key not in seen_devices:
-                            seen_devices.add(device_key)
-                            discovered_devices.append({
-                                'name': device_name,
-                                'ip': device_ip,
-                                'port': device_port
-                            })
-                            # Update animation with discovered devices
-                            if update_animation_callback:
-                                try:
-                                    update_animation_callback(len(discovered_devices), discovered_devices.copy())
-                                except:
-                                    update_animation_callback(len(discovered_devices))
-            except socket.timeout:
-                # Update animation during timeout (waiting period)
-                current_time = time.time()
-                if update_animation_callback and (current_time - last_animation_update) >= 0.3:
-                    try:
-                        update_animation_callback(len(discovered_devices), discovered_devices.copy())
-                    except:
-                        update_animation_callback(len(discovered_devices))
-                    last_animation_update = current_time
-                # Check if we've exceeded total timeout
-                if time.time() - start_time >= DISCOVERY_TIMEOUT:
-                    break
-                continue
-            except Exception as e:
-                # Continue listening on error
-                continue
-        
-        discovery_listen_sock.close()
-        
-        # If on Linux (e.g. Raspberry Pi), also check DHCP leases and ARP table
+
+            if update_animation_callback and (time.time() - last_animation_update) >= 0.3:
+                try:
+                    update_animation_callback(len(discovered_devices), discovered_devices.copy())
+                except TypeError:
+                    update_animation_callback(len(discovered_devices))
+                last_animation_update = time.time()
+
+        # On Linux (e.g. Raspberry Pi router), also check DHCP leases and ARP table
         if sys.platform.startswith('linux'):
-            # First try DHCP leases (Raspberry Pi as router)
-            dhcp_leases = get_dhcp_leases()
-            for device in dhcp_leases:
+            for device in get_dhcp_leases() + get_arp_table():
                 device_key = f"{device['ip']}:{device['port']}"
                 if device_key not in seen_devices:
                     seen_devices.add(device_key)
                     discovered_devices.append(device)
-            
-            # Fallback to ARP table if needed or as additional source
-            arp_devices = get_arp_table()
-            for device in arp_devices:
-                device_key = f"{device['ip']}:{device['port']}"
-                if device_key not in seen_devices:
-                    seen_devices.add(device_key)
-                    discovered_devices.append(device)
-            
-            # Final update to animation if any new devices were found via file system
+
             if update_animation_callback:
                 try:
                     update_animation_callback(len(discovered_devices), discovered_devices.copy())
-                except:
+                except TypeError:
                     update_animation_callback(len(discovered_devices))
-        
+
     except Exception as e:
         log_message(f"Error during device discovery: {e}")
-    
+    finally:
+        for sock in (req_sock, bcast_sock):
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
     return discovered_devices
 
 def scan_devices(stdscr):
@@ -1095,7 +1745,8 @@ def send_audio(stdscr):
 
     # Open audio stream if not already open
     if stream is None:
-        stream = audio.open(
+        pa = get_audio_instance()
+        stream = pa.open(
             format=FORMAT,
             channels=CHANNELS,
             rate=RATE,
@@ -1120,6 +1771,8 @@ def send_audio(stdscr):
     stop_threads = False
     device_queues.clear()
     device_threads.clear()
+    reset_device_stats()
+    crossover_state = CrossoverState()
     
     for device in DEVICES:
         device_queues[device['name']] = Queue(maxsize=QUEUE_MAXSIZE)
@@ -1145,16 +1798,15 @@ def send_audio(stdscr):
     try:
         while True:
             audio_data = stream.read(CHUNK, exception_on_overflow=EXCEPTION_ON_OVERFLOW)
-            # Convert bytes to numpy array
-            audio_array = np.frombuffer(audio_data, dtype=np.int16)
-            # Apply volume adjustment
-            audio_array = np.clip(audio_array * VOLUME_FACTOR, -32768, 32767).astype(np.int16)
-            
-            # Convert mono to stereo by duplicating each sample
-            stereo_array = np.repeat(audio_array, 2)
-            
-            # Convert back to bytes
-            filtered_audio_data = stereo_array.tobytes()
+            filtered_audio_data, _metrics = process_audio_chunk(
+                audio_data,
+                sample_rate=RATE,
+                volume_factor=VOLUME_FACTOR,
+                muted=MUTED,
+                crossover_enabled=CROSSOVER_ENABLED,
+                crossover_freq=CROSSOVER_FREQ,
+                filter_state=crossover_state,
+            )
             send(filtered_audio_data)
             
             # Update the display
@@ -1177,24 +1829,33 @@ def send_audio(stdscr):
     finally:
         # Stop all sender threads
         stop_threads = True
-        for device in DEVICES:
-            device_queues[device['name']].put(None)
+        for device in list(DEVICES):
+            q = device_queues.get(device['name'])
+            if q is not None:
+                try:
+                    q.put(None, timeout=0.2)
+                except Full:
+                    pass
+
+        for thread in list(device_threads.values()):
+            thread.join(timeout=0.5)
             
         # Close audio resources
         if stream:
             try:
                 stream.stop_stream()
                 stream.close()
-            except:
+            except Exception:
                 pass
             stream = None
             
-        # Only terminate if we're completely done (CLI exit)
-        # audio.terminate() 
-        
         # Close all sockets
-        for sock in device_sockets.values():
-            sock.close()
+        for sock in list(device_sockets.values()):
+            try:
+                sock.close()
+            except OSError:
+                pass
+        device_sockets.clear()
 
 
 def main(stdscr):
@@ -1209,4 +1870,7 @@ def main(stdscr):
             break
 
 if __name__ == '__main__':
+    if curses is None:
+        print("Error: 'curses' is not available on this platform. Use 'python web_sender.py' instead (or install windows-curses).")
+        sys.exit(1)
     curses.wrapper(main)

@@ -1,11 +1,48 @@
 #include <WiFi.h>
 #include <WiFiUdp.h>
-#include <driver/i2s.h>
+#include <WebServer.h>
+#include <DNSServer.h>
+#include <Preferences.h>
+#include <driver/i2s_std.h>
 #include <Arduino.h>
 #include <Adafruit_NeoPixel.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/semphr.h>
 
 // Which you should have in your /include folder
 #include "receiver_config.h"
+
+// Fallback defaults for compatibility with older receiver_config.h files
+#ifndef WIFI_RECONNECT_INTERVAL_MS
+#define WIFI_RECONNECT_INTERVAL_MS 500
+#endif
+#ifndef WIFI_RECONNECT_MAX_MS
+#define WIFI_RECONNECT_MAX_MS 6000
+#endif
+#ifndef I2S_WRITE_TIMEOUT_MS
+#define I2S_WRITE_TIMEOUT_MS 50
+#endif
+
+// 3-amplifier (dual I2S) hardware defaults
+#ifndef I2S1_NUM
+#define I2S1_NUM 1
+#endif
+#ifndef I2S1_BCK_IO
+#define I2S1_BCK_IO GPIO_NUM_6
+#endif
+#ifndef I2S1_WS_IO
+#define I2S1_WS_IO GPIO_NUM_7
+#endif
+#ifndef I2S1_DO_IO
+#define I2S1_DO_IO GPIO_NUM_8
+#endif
+#ifndef CROSSOVER_FREQ_HZ
+#define CROSSOVER_FREQ_HZ 220
+#endif
+#ifndef CONTROL_PORT
+#define CONTROL_PORT 6669
+#endif
 
 // Circular buffer structure
 struct AudioBuffer {
@@ -14,137 +51,345 @@ struct AudioBuffer {
     bool filled;
 };
 
+enum AddBufferResult {
+    ADD_OK = 0,
+    ADD_BUFFER_FULL,
+    ADD_INVALID_AUDIO
+};
+
 // Circular buffer management
 AudioBuffer audioBuffers[NUM_BUFFERS];
 volatile int writeIndex = 0;
 volatile int readIndex = 0;
 volatile int buffersAvailable = 0;
+static SemaphoreHandle_t audioMutex = NULL;
+static SemaphoreHandle_t ledMutex = NULL;
 
 Adafruit_NeoPixel strip = Adafruit_NeoPixel(NUM_PIXELS, NEOPIXEL_PIN, NEO_GRB + NEO_KHZ800);
 
 static unsigned int data_received_times = 0;
+static unsigned long last_audio_packet_ms = 0;
 WiFiUDP udp;
 WiFiUDP discovery_udp;
+#ifdef DIAG_NET
+WiFiUDP diag_udp;
+#endif
+static i2s_chan_handle_t i2s_tx_handle = NULL;
+#ifndef FIRMWARE_VERSION
+#define FIRMWARE_VERSION "0.3"
+#endif
+
+#ifdef VEST_DUAL_I2S
+static i2s_chan_handle_t i2s_tx_handle1 = NULL;
+WiFiUDP control_udp;
+static bool firmware_crossover_enabled = true;
+// Per-channel 2nd-order complementary crossover state (L/R shoulders)
+static float lp_l1 = 0.0f, lp_l2 = 0.0f;
+static float lp_r1 = 0.0f, lp_r2 = 0.0f;
+static int16_t chest_buf[BUFFER_SIZE / 2];
+static int16_t shoulder_buf[BUFFER_SIZE / 2];
+#define FIRMWARE_VARIANT "3AMP"
+#define FIRMWARE_CAPS "CROSSOVER"
+#define ACK_PAYLOAD "OK|3AMP|CROSSOVER|" FIRMWARE_VERSION
+#else
+#define FIRMWARE_VARIANT "CLASSIC"
+#define FIRMWARE_CAPS ""
+#define ACK_PAYLOAD "OK|CLASSIC||" FIRMWARE_VERSION
+#endif
+
+#ifdef DIAG_LOG
+static unsigned long diag_rx = 0;
+static unsigned long diag_ack = 0;
+static unsigned long diag_ackfail = 0;
+static unsigned long diag_full = 0;
+static unsigned long diag_invalid = 0;
+static unsigned long diag_toolarge = 0;
+static unsigned long diag_badread = 0;
+static unsigned long diag_i2s_err = 0;
+static unsigned long diag_loops = 0;
+#endif
 
 void setup_i2s();
+static void audioPlaybackTask(void* arg);
 void broadcast_device_info();
-void handle_discovery_request(); 
+void handle_discovery_request();
+void set_led_color(uint8_t r, uint8_t g, uint8_t b);
+unsigned long compute_playback_interval_ms(int num_bytes);
 
 bool wifi_connected = false;
+static unsigned long reconnect_started_at = 0;
+static unsigned long last_reconnect_attempt = 0;
 
-void setup() {
-    Serial.begin(SERIAL_BAUD);
-    
-    strip.begin();
-    strip.setPixelColor(0, strip.Color(LED_COLOR_INITIAL_R, LED_COLOR_INITIAL_G, LED_COLOR_INITIAL_B));
-    strip.setBrightness(LED_BRIGHTNESS);
-    strip.show();
-
-    // First, scan for networks
-    Serial.println("Scanning for WiFi networks...");
-    int n = WiFi.scanNetworks();
-    bool network_found = false;
-    
-    if (n == 0) {
-        Serial.println("No networks found!");
-    } else {
-        Serial.printf("%d networks found\n", n);
-        for (int i = 0; i < n; ++i) {
-            if (WiFi.SSID(i) == String(ssid)) {
-                network_found = true;
-                Serial.printf("Target network '%s' found! Signal strength: %d dBm\n", ssid, WiFi.RSSI(i));
-                break;
-            }
-            delay(WIFI_SCAN_DELAY);
-        }
+void set_led_color(uint8_t r, uint8_t g, uint8_t b) {
+    static bool initialized = false;
+    static uint8_t last_r = 0, last_g = 0, last_b = 0;
+    if (ledMutex) xSemaphoreTake(ledMutex, portMAX_DELAY);
+    if (!initialized || last_r != r || last_g != g || last_b != b) {
+        initialized = true;
+        last_r = r;
+        last_g = g;
+        last_b = b;
+        strip.setPixelColor(0, strip.Color(r, g, b));
+        strip.show();
     }
+    if (ledMutex) xSemaphoreGive(ledMutex);
+}
 
-    if (!network_found) {
-        Serial.printf("Could not find network '%s'. Please check SSID spelling.\n", ssid);
-        Serial.println("Available networks:");
-        for (int i = 0; i < n; ++i) {
-            Serial.printf("%d: %s (%d dBm)\n", i + 1, WiFi.SSID(i).c_str(), WiFi.RSSI(i));
-            delay(WIFI_SCAN_DELAY);
-        }
-        Serial.println("Restarting in 10 seconds...");
-        delay(10000);
-        ESP.restart();
+unsigned long compute_playback_interval_ms(int num_bytes) {
+    unsigned long bytes_per_frame = 2UL * (SAMPLE_BITS / 8UL); // Stereo PCM
+    unsigned long bytes_per_sec = (unsigned long)SAMPLE_RATE * bytes_per_frame;
+    if (bytes_per_sec == 0) {
+        return 16;
     }
+    unsigned long interval = (1000UL * (unsigned long)num_bytes) / bytes_per_sec;
+    return (interval < 1) ? 1 : interval;
+}
 
-    // Try to connect
-    Serial.printf("Attempting to connect to '%s'...\n", ssid);
-    WiFi.disconnect(true);  // Disconnect from any previous connections
-    WiFi.mode(WIFI_STA);   // Set to station mode
+// ==================== WI-FI PROVISIONING (NVS + CAPTIVE PORTAL) ====================
+
+static const char* WIFI_PREF_NS = "soundstream";
+static const char* WIFI_KEY_SSID = "wifi_ssid";
+static const char* WIFI_KEY_PASS = "wifi_pass";
+
+static Preferences prefs;
+static WebServer portalServer(80);
+static DNSServer portalDns;
+static String portalSsid;
+static String portalOptions;
+static unsigned long portalRestartAt = 0;
+
+static String htmlEscape(const String& input) {
+    String out = input;
+    out.replace("&", "&amp;");
+    out.replace("<", "&lt;");
+    out.replace(">", "&gt;");
+    out.replace("\"", "&quot;");
+    out.replace("'", "&#39;");
+    return out;
+}
+
+static void loadWifiCredentials(String& outSsid, String& outPass, bool& fromNvs) {
+    prefs.begin(WIFI_PREF_NS, true);
+    outSsid = prefs.getString(WIFI_KEY_SSID, "");
+    outPass = prefs.getString(WIFI_KEY_PASS, "");
+    prefs.end();
+    fromNvs = outSsid.length() > 0;
+
+    // First boot / migration: seed from compile-time receiver_config.h if valid
+    if (!fromNvs && ssid && strlen(ssid) > 0 && strcmp(ssid, "somewifi") != 0) {
+        outSsid = ssid;
+        outPass = password ? password : "";
+    }
+}
+
+static void saveWifiCredentials(const String& targetSsid, const String& targetPass) {
+    prefs.begin(WIFI_PREF_NS, false);
+    prefs.putString(WIFI_KEY_SSID, targetSsid);
+    prefs.putString(WIFI_KEY_PASS, targetPass);
+    prefs.end();
+}
+
+static bool connectWifi(const String& targetSsid, const String& targetPass) {
+    if (targetSsid.length() == 0) {
+        return false;
+    }
+    Serial.printf("Connecting to WiFi '%s'...\n", targetSsid.c_str());
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);  // Disable modem sleep for low-latency UDP audio
+    WiFi.setAutoReconnect(true);
     delay(100);
-    WiFi.begin(ssid, password);
-    
-    // Wait for connection with timeout
+    WiFi.begin(targetSsid.c_str(), targetPass.c_str());
+    // Re-apply after STA start (STA_START event may restore modem sleep)
+    WiFi.setSleep(false);
+
     int timeout_counter = 0;
     while (WiFi.status() != WL_CONNECTED && timeout_counter < WIFI_CONNECT_TIMEOUT) {
         delay(500);
         Serial.print(".");
         timeout_counter++;
-        
-        if (timeout_counter % 10 == 0) {
-            Serial.println();
-            int status = WiFi.status();
-            Serial.printf("Still trying to connect... WiFi status: %d\n", status);
-            switch(status) {
-                case WL_IDLE_STATUS:
-                    Serial.println("Idle");
-                    break;
-                case WL_NO_SSID_AVAIL:
-                    Serial.println("Cannot find the target network");
-                    break;
-                case WL_SCAN_COMPLETED:
-                    Serial.println("Scan completed");
-                    break;
-                case WL_CONNECT_FAILED:
-                    Serial.println("Connect failed - Check your password");
-                    break;
-                case WL_CONNECTION_LOST:
-                    Serial.println("Connection was lost");
-                    break;
-                case WL_DISCONNECTED:
-                    Serial.println("Disconnected from network");
-                    break;
-                default:
-                    Serial.println("Unknown status");
-            }
-        }
     }
     Serial.println();
-    
     if (WiFi.status() == WL_CONNECTED) {
-        Serial.print("Connected to WiFi! IP address: ");
-        Serial.println(WiFi.localIP());
-        Serial.printf("SSID: %s, Signal Strength (RSSI): %d dBm\n", WiFi.SSID().c_str(), WiFi.RSSI());
-        
-        // Only initialize audio after WiFi is connected
-        setup_i2s();
-        
-        // Initialize circular buffer
-        for (int i = 0; i < NUM_BUFFERS; i++) {
-            audioBuffers[i].filled = false;
+        WiFi.setSleep(false);  // Ensure WIFI_PS_NONE is active on the connected STA
+        return true;
+    }
+    return false;
+}
+
+static String buildPortalPage() {
+    String page = R"HTML(<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>拾聪 EMBRACING · 背心配网</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f2ef;color:#111;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}
+.wrap{max-width:460px;margin:0 auto;padding:28px 18px}
+.brand{font-size:12px;letter-spacing:.14em;color:#6f6f68;margin-bottom:6px}
+h1{font-size:22px;margin:0 0 8px}
+p{font-size:13px;line-height:1.6;color:#55554f}
+.card{background:#fff;border:1px solid #d4d4ce;padding:18px;margin-top:16px}
+label{display:block;font-size:12px;font-weight:600;margin:12px 0 6px}
+select,input{width:100%;height:40px;border:1px solid #b9b9b1;background:#fff;padding:0 10px;font-size:14px;border-radius:0;outline:none}
+select:focus,input:focus{border-color:#111}
+button{width:100%;height:42px;margin-top:18px;background:#111;color:#f2f2ef;border:0;font-size:14px;font-weight:700;cursor:pointer}
+button:active{background:#e84a1b}
+.tip{margin-top:12px;font-size:12px;color:#77776f}
+</style></head>
+<body><div class="wrap">
+<div class="brand">拾聪 EMBRACING · STAGE BOX v0.2</div>
+<h1>背心 Wi-Fi 配网</h1>
+<p>选择或输入要连接的 2.4GHz Wi-Fi，保存后设备会自动重启并连接。以后更换路由器无需重新刷固件。</p>
+<div class="card">
+<form method="POST" action="/save">
+<label for="net">附近的 2.4GHz Wi-Fi</label>
+<select id="net" onchange="if(this.value){document.getElementById('ssid').value=this.value}">
+<option value="">— 选择网络（也可手动输入）—</option>
+)HTML";
+    page += portalOptions;
+    page += R"HTML(</select>
+<label for="ssid">Wi-Fi 名称 (SSID)</label>
+<input id="ssid" name="ssid" maxlength="64" autocomplete="off" autocapitalize="none" required>
+<label for="pass">Wi-Fi 密码</label>
+<input id="pass" name="pass" type="password" maxlength="64" autocomplete="off">
+<button type="submit">保存并连接</button>
+</form>
+<div class="tip">仅支持 2.4GHz Wi-Fi。设备热点：)HTML";
+    page += htmlEscape(portalSsid);
+    page += R"HTML(</div>
+</div></div></body></html>)HTML";
+    return page;
+}
+
+static void handlePortalRoot() {
+    portalServer.send(200, "text/html; charset=utf-8", buildPortalPage());
+}
+
+static void handlePortalSave() {
+    String newSsid = portalServer.arg("ssid");
+    newSsid.trim();
+    String newPass = portalServer.arg("pass");
+    if (newSsid.length() == 0) {
+        portalServer.send(400, "text/html; charset=utf-8",
+                          String("<!doctype html><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+                                 "<body style='font-family:sans-serif;padding:24px'><h3>Wi-Fi 名称不能为空</h3><a href='/'>返回</a></body>"));
+        return;
+    }
+    saveWifiCredentials(newSsid, newPass);
+    portalServer.send(200, "text/html; charset=utf-8",
+                      String("<!doctype html><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+                             "<body style='font-family:sans-serif;padding:24px;background:#f2f2ef;color:#111'>"
+                             "<h3>已保存，正在重启并连接 Wi-Fi…</h3>"
+                             "<p>稍后回到原来的网络，即可在控制台看到这台背心。</p></body>"));
+    // Let the HTTP response flush before rebooting (restart is handled in portal loop)
+    portalServer.client().flush();
+    portalRestartAt = millis() + 1500;
+}
+
+static void handlePortalNotFound() {
+    portalServer.sendHeader("Location", String("http://") + WiFi.softAPIP().toString() + "/", true);
+    portalServer.send(302, "text/plain", "");
+}
+
+static void startProvisioningPortal() {
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);
+
+    // Scan once before starting AP so the list is ready on first page load
+    int n = WiFi.scanNetworks();
+    portalOptions = "";
+    String seen = "\n";
+    for (int i = 0; i < n; ++i) {
+        String name = WiFi.SSID(i);
+        if (name.length() == 0) continue;
+        String key = "\n" + name + "\n";
+        if (seen.indexOf(key) >= 0) continue;
+        seen += name + "\n";
+        String esc = htmlEscape(name);
+        portalOptions += "<option value=\"" + esc + "\">" + esc + " (" + String((int)WiFi.RSSI(i)) + " dBm)</option>";
+    }
+    WiFi.scanDelete();
+
+    WiFi.mode(WIFI_AP_STA);
+    WiFi.setSleep(false);
+    String mac = WiFi.macAddress();
+    String suffix = mac.substring(mac.length() - 5);
+    suffix.replace(":", "");
+    portalSsid = "Vest-Setup-" + suffix;
+    WiFi.softAP(portalSsid.c_str());
+
+    portalDns.start(53, "*", WiFi.softAPIP());
+    portalServer.on("/", HTTP_GET, handlePortalRoot);
+    portalServer.on("/save", HTTP_POST, handlePortalSave);
+    portalServer.onNotFound(handlePortalNotFound);
+    portalServer.begin();
+
+    Serial.printf("Wi-Fi setup portal started: SSID='%s', open http://%s/\n",
+                  portalSsid.c_str(), WiFi.softAPIP().toString().c_str());
+    set_led_color(255, 90, 0); // orange = provisioning / busy
+
+    portalRestartAt = 0;
+    while (true) {
+        portalDns.processNextRequest();
+        portalServer.handleClient();
+        if (portalRestartAt != 0 && (long)(millis() - portalRestartAt) >= 0) {
+            delay(50);
+            ESP.restart();
         }
-        
-        strip.setPixelColor(0, strip.Color(LED_COLOR_CONNECTED_R, LED_COLOR_CONNECTED_G, LED_COLOR_CONNECTED_B)); // Green = connected
-        strip.show();
-        wifi_connected = true;
-    } else {
-        Serial.println("Failed to connect to WiFi! Please check your credentials or WiFi availability.");
-        Serial.printf("Last WiFi Status: %d\n", WiFi.status());
-        strip.setPixelColor(0, strip.Color(LED_COLOR_NOT_CONNECTED_R, LED_COLOR_NOT_CONNECTED_G, LED_COLOR_NOT_CONNECTED_B)); // Red = connection failed
-        strip.show();
-        // Restart the ESP32 after connection failure
-        Serial.println("Restarting ESP32...");
-        delay(WIFI_RECONNECT_DELAY);
-        ESP.restart();
+        delay(2);
+    }
+}
+
+void setup() {
+    Serial.begin(SERIAL_BAUD);
+    audioMutex = xSemaphoreCreateMutex();
+    ledMutex = xSemaphoreCreateMutex();
+
+    strip.begin();
+    strip.setBrightness(LED_BRIGHTNESS);
+    set_led_color(LED_COLOR_INITIAL_R, LED_COLOR_INITIAL_G, LED_COLOR_INITIAL_B);
+
+    String targetSsid;
+    String targetPass;
+    bool fromNvs = false;
+    loadWifiCredentials(targetSsid, targetPass, fromNvs);
+
+#ifdef FORCE_PORTAL_TEST
+    startProvisioningPortal();
+    return;
+#endif
+
+    if (!connectWifi(targetSsid, targetPass)) {
+        Serial.println("WiFi connection failed; starting captive provisioning portal...");
+        startProvisioningPortal();
+        return;
     }
 
+    if (!fromNvs || WiFi.SSID() != targetSsid) {
+        saveWifiCredentials(targetSsid, targetPass);
+    }
+    Serial.print("Connected to WiFi! IP address: ");
+    Serial.println(WiFi.localIP());
+    Serial.printf("SSID: %s, Signal Strength (RSSI): %d dBm\n", WiFi.SSID().c_str(), (int)WiFi.RSSI());
+
+    // Only initialize audio after WiFi is connected
+    setup_i2s();
+
+    // Initialize circular buffer and start decoupled playback task
+    for (int i = 0; i < NUM_BUFFERS; i++) {
+        audioBuffers[i].filled = false;
+    }
+    xTaskCreatePinnedToCore(audioPlaybackTask, "audio_play", 4096, NULL, 1, NULL, 1);
+
+    set_led_color(LED_COLOR_CONNECTED_R, LED_COLOR_CONNECTED_G, LED_COLOR_CONNECTED_B); // Green = connected
+    wifi_connected = true;
+
     // Start UDP for audio data
-    udp.begin(PORT);
-    Serial.printf("Listening on UDP port %d for audio data\n", PORT);
+    int udp_begin_ok = udp.begin(PORT);
+    last_audio_packet_ms = millis();
+    Serial.printf("Listening on UDP port %d for audio data (begin=%d, ACK=%d, VALIDATE=%d)\n",
+                  PORT, udp_begin_ok, (int)ACK_ENABLED, (int)VALIDATE_AUDIO_DATA);
     
     // Start UDP for device discovery
     if (DISCOVERY_ENABLED) {
@@ -153,49 +398,86 @@ void setup() {
         Serial.printf("Device name: %s\n", DEVICE_NAME);
         Serial.printf("Device MAC: %s\n", WiFi.macAddress().c_str());
     }
+
+#ifdef DIAG_NET
+    diag_udp.begin(6668);
+#endif
+#ifdef VEST_DUAL_I2S
+    control_udp.begin(CONTROL_PORT);
+    Serial.printf("Firmware crossover control enabled on UDP port %d\n", CONTROL_PORT);
+#endif
+}
+
+static void setup_i2s_channel(int port, int bck, int ws, int dout,
+                              i2s_chan_handle_t* out_handle, const char* label) {
+    *out_handle = NULL;
+    i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(port, I2S_ROLE_MASTER);
+    chan_cfg.dma_desc_num = I2S_DMA_BUF_COUNT;
+    chan_cfg.dma_frame_num = I2S_DMA_BUF_LEN;
+    chan_cfg.auto_clear = I2S_TX_DESC_AUTO_CLEAR;
+
+    esp_err_t err = i2s_new_channel(&chan_cfg, out_handle, NULL);
+    if (err != ESP_OK) {
+        Serial.printf("%s I2S channel alloc failed: %d\n", label, err);
+        return;
+    }
+
+    i2s_std_config_t std_cfg = {};
+    std_cfg.clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(SAMPLE_RATE);
+    std_cfg.slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(
+        (i2s_data_bit_width_t)SAMPLE_BITS, I2S_SLOT_MODE_STEREO);
+    std_cfg.gpio_cfg.mclk = I2S_GPIO_UNUSED;
+    std_cfg.gpio_cfg.bclk = (gpio_num_t)bck;
+    std_cfg.gpio_cfg.ws = (gpio_num_t)ws;
+    std_cfg.gpio_cfg.dout = (gpio_num_t)dout;
+    std_cfg.gpio_cfg.din = I2S_GPIO_UNUSED;
+
+    err = i2s_channel_init_std_mode(*out_handle, &std_cfg);
+    if (err != ESP_OK) {
+        Serial.printf("%s I2S init failed: %d\n", label, err);
+        i2s_del_channel(*out_handle);
+        *out_handle = NULL;
+        return;
+    }
+
+    err = i2s_channel_enable(*out_handle);
+    if (err != ESP_OK) {
+        Serial.printf("%s I2S enable failed: %d\n", label, err);
+        i2s_del_channel(*out_handle);
+        *out_handle = NULL;
+        return;
+    }
+
+    Serial.printf("%s I2S initialized: port=%d BCK=%d WS=%d DOUT=%d rate=%d bits=%d\n",
+                  label, port, bck, ws, dout, SAMPLE_RATE, SAMPLE_BITS);
 }
 
 void setup_i2s() {
-    i2s_config_t i2s_config = {
-        .mode = I2S_SD_MODE,
-        .sample_rate = SAMPLE_RATE,
-        .bits_per_sample = (SAMPLE_BITS == 16) ? I2S_BITS_PER_SAMPLE_16BIT : I2S_BITS_PER_SAMPLE_32BIT,
-        .channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT,
-        .communication_format = I2S_COMM_FORMAT_STAND_I2S,
-        .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,
-        .dma_buf_count = I2S_DMA_BUF_COUNT,
-        .dma_buf_len = I2S_DMA_BUF_LEN,
-        .use_apll = I2S_USE_APLL,
-        .tx_desc_auto_clear = I2S_TX_DESC_AUTO_CLEAR,
-        .fixed_mclk = 0
-    }; 
-
-    i2s_pin_config_t pin_config = {
-        .bck_io_num = I2S_BCK_IO,
-        .ws_io_num = I2S_WS_IO,
-        .data_out_num = I2S_DO_IO,
-        .data_in_num = I2S_PIN_NO_CHANGE
-    };
-
-    // start I2S
-    i2s_driver_install(I2S_NUM, &i2s_config, 0, NULL);
-    i2s_set_pin(I2S_NUM, &pin_config);
-    i2s_set_clk(I2S_NUM, SAMPLE_RATE, SAMPLE_BITS, I2S_CHANNEL_STEREO);
-    Serial.printf("I2S initialized. Rate: %d, Bits: %d\n", SAMPLE_RATE, SAMPLE_BITS);
+#ifdef VEST_DUAL_I2S
+    // I2S0: chest amplifier (mono low-pass output sent on both slots)
+    setup_i2s_channel((int)I2S_NUM, (int)I2S_BCK_IO, (int)I2S_WS_IO, (int)I2S_DO_IO,
+                      &i2s_tx_handle, "Chest");
+    // I2S1: two shoulder amplifiers sharing BCK/WS/DOUT; left/right slot selects amp
+    setup_i2s_channel((int)I2S1_NUM, (int)I2S1_BCK_IO, (int)I2S1_WS_IO, (int)I2S1_DO_IO,
+                      &i2s_tx_handle1, "Shoulder");
+#else
+    setup_i2s_channel((int)I2S_NUM, (int)I2S_BCK_IO, (int)I2S_WS_IO, (int)I2S_DO_IO,
+                      &i2s_tx_handle, "Main");
+#endif
 }
 
-bool add_to_buffer(char* buffer, int len) {
-    if (buffersAvailable >= NUM_BUFFERS) {
-        return false;  // Buffer full
-    }
-
+AddBufferResult add_to_buffer(char* buffer, int len) {
     // Validate buffer length for stereo 16-bit samples
     if (len % 4 != 0) {
         Serial.printf("Warning: Invalid buffer length %d, truncating to %d\n", len, (len / 4) * 4);
         len = (len / 4) * 4;
     }
 
-    // Validate sample values
+    if (len <= 0) {
+        return ADD_INVALID_AUDIO;
+    }
+
+    // Validate sample values (optional; disabled by default so silent frames do not trigger warnings)
     if (VALIDATE_AUDIO_DATA) {
         int16_t* samples = (int16_t*)buffer;
         int num_samples = len / 2;
@@ -210,9 +492,14 @@ bool add_to_buffer(char* buffer, int len) {
         }
         
         if (!valid_audio) {
-            Serial.println("Warning: Received silent or invalid audio data");
-            return false;
+            return ADD_INVALID_AUDIO;
         }
+    }
+
+    if (audioMutex) xSemaphoreTake(audioMutex, portMAX_DELAY);
+    if (buffersAvailable >= NUM_BUFFERS) {
+        if (audioMutex) xSemaphoreGive(audioMutex);
+        return ADD_BUFFER_FULL;  // Buffer full
     }
 
     // Copy data to the next write buffer
@@ -222,43 +509,168 @@ bool add_to_buffer(char* buffer, int len) {
     
     writeIndex = (writeIndex + 1) % NUM_BUFFERS;
     buffersAvailable++;
+    if (audioMutex) xSemaphoreGive(audioMutex);
     
-    return true;
+    return ADD_OK;
 }
 
 void sound_play() {
     static bool is_playing = false;
+    static unsigned long last_play_ms = 0;
 
-    if (buffersAvailable == 0 || !audioBuffers[readIndex].filled) {
-        if (is_playing) {
-            // Was playing but now stopped - show green
-            strip.setPixelColor(0, strip.Color(LED_COLOR_CONNECTED_R, LED_COLOR_CONNECTED_G, LED_COLOR_CONNECTED_B));
-            strip.show();
+    AudioBuffer current;
+    bool hasData = false;
+    if (audioMutex) xSemaphoreTake(audioMutex, portMAX_DELAY);
+    if (buffersAvailable > 0 && audioBuffers[readIndex].filled) {
+        current = audioBuffers[readIndex];
+        audioBuffers[readIndex].filled = false;
+        readIndex = (readIndex + 1) % NUM_BUFFERS;
+        buffersAvailable--;
+        hasData = true;
+    }
+    if (audioMutex) xSemaphoreGive(audioMutex);
+
+    if (!hasData) {
+        // Hold blue briefly across tiny gaps between network chunks so the
+        // status LED does not flicker green at packet frequency.
+        if (is_playing && (millis() - last_play_ms) > 350) {
+            set_led_color(LED_COLOR_CONNECTED_R, LED_COLOR_CONNECTED_G, LED_COLOR_CONNECTED_B);
             is_playing = false;
         }
         return;  // No data to play
     }
 
+    last_play_ms = millis();
+
     // Start playing - show blue
     if (!is_playing) {
-        strip.setPixelColor(0, strip.Color(LED_COLOR_PLAYING_R, LED_COLOR_PLAYING_G, LED_COLOR_PLAYING_B));
-        strip.show();
+        set_led_color(LED_COLOR_PLAYING_R, LED_COLOR_PLAYING_G, LED_COLOR_PLAYING_B);
         is_playing = true;
     }
 
-    AudioBuffer* currentBuffer = &audioBuffers[readIndex];
-        
-    size_t wrote = 0;
-    i2s_write(I2S_NUM, currentBuffer->data, currentBuffer->length, &wrote, portMAX_DELAY);
-    
-    if (wrote != currentBuffer->length) {
-        Serial.printf("Warning: Only wrote %d of %d bytes\n", wrote, currentBuffer->length);
+    AudioBuffer* currentBuffer = &current;
+
+#ifdef VEST_DUAL_I2S
+    if (i2s_tx_handle == NULL && i2s_tx_handle1 == NULL) {
+        return;
     }
 
-    // Mark buffer as empty and move to next
-    audioBuffers[readIndex].filled = false;
-    readIndex = (readIndex + 1) % NUM_BUFFERS;
-    buffersAvailable--;
+    const int frames = currentBuffer->length / 4; // 16-bit stereo frames
+    const int16_t* in = (const int16_t*)currentBuffer->data;
+    const float dt = 1.0f / (float)SAMPLE_RATE;
+    float cutoff = (float)CROSSOVER_FREQ_HZ;
+    if (cutoff < 60.0f) cutoff = 60.0f;
+    if (cutoff > (float)SAMPLE_RATE * 0.45f) cutoff = (float)SAMPLE_RATE * 0.45f;
+    const float rc = 1.0f / (2.0f * 3.14159265f * cutoff);
+    const float alpha = dt / (rc + dt);
+
+    for (int i = 0; i < frames; i++) {
+        const float l = (float)in[2 * i];
+        const float r = (float)in[2 * i + 1];
+
+        // 2nd-order cascaded low-pass per channel; high-pass = input - low-pass.
+        // Filters keep running even when crossover is off so toggling is click-free.
+        lp_l1 += alpha * (l - lp_l1);
+        lp_l2 += alpha * (lp_l1 - lp_l2);
+        lp_r1 += alpha * (r - lp_r1);
+        lp_r2 += alpha * (lp_r1 - lp_r2);
+
+        float chest_f;
+        float shoulder_l;
+        float shoulder_r;
+        if (firmware_crossover_enabled) {
+            chest_f = 0.5f * (lp_l2 + lp_r2); // chest: low band mono
+            shoulder_l = l - lp_l2;           // left shoulder: high band L
+            shoulder_r = r - lp_r2;           // right shoulder: high band R
+        } else {
+            chest_f = 0.5f * (l + r);         // full-band mono to chest
+            shoulder_l = l;                   // full-band L to left shoulder
+            shoulder_r = r;                   // full-band R to right shoulder
+        }
+
+        if (chest_f > 32767.0f) chest_f = 32767.0f;
+        if (chest_f < -32768.0f) chest_f = -32768.0f;
+        if (shoulder_l > 32767.0f) shoulder_l = 32767.0f;
+        if (shoulder_l < -32768.0f) shoulder_l = -32768.0f;
+        if (shoulder_r > 32767.0f) shoulder_r = 32767.0f;
+        if (shoulder_r < -32768.0f) shoulder_r = -32768.0f;
+
+        const int16_t chest_sample = (int16_t)chest_f;
+        chest_buf[2 * i] = chest_sample;
+        chest_buf[2 * i + 1] = chest_sample;
+        shoulder_buf[2 * i] = (int16_t)shoulder_l;
+        shoulder_buf[2 * i + 1] = (int16_t)shoulder_r;
+    }
+
+    if (frames > 0) {
+        const size_t out_bytes = (size_t)frames * 4;
+        if (i2s_tx_handle != NULL) {
+            size_t wrote0 = 0;
+            esp_err_t err0 = i2s_channel_write(i2s_tx_handle, chest_buf, out_bytes, &wrote0, I2S_WRITE_TIMEOUT_MS);
+            if (err0 != ESP_OK || wrote0 != out_bytes) {
+#ifdef DIAG_LOG
+                diag_i2s_err++;
+#endif
+                Serial.printf("Warning: chest I2S write err=%d, wrote %u of %u bytes\n",
+                              err0, (unsigned)wrote0, (unsigned)out_bytes);
+            }
+        }
+        if (i2s_tx_handle1 != NULL) {
+            size_t wrote1 = 0;
+            esp_err_t err1 = i2s_channel_write(i2s_tx_handle1, shoulder_buf, out_bytes, &wrote1, I2S_WRITE_TIMEOUT_MS);
+            if (err1 != ESP_OK || wrote1 != out_bytes) {
+#ifdef DIAG_LOG
+                diag_i2s_err++;
+#endif
+                Serial.printf("Warning: shoulder I2S write err=%d, wrote %u of %u bytes\n",
+                              err1, (unsigned)wrote1, (unsigned)out_bytes);
+            }
+        }
+    }
+#else
+    if (i2s_tx_handle == NULL) {
+        return;
+    }
+
+    size_t wrote = 0;
+    esp_err_t err = i2s_channel_write(
+        i2s_tx_handle,
+        currentBuffer->data,
+        currentBuffer->length,
+        &wrote,
+        I2S_WRITE_TIMEOUT_MS
+    );
+    
+    if (err != ESP_OK || wrote != (size_t)currentBuffer->length) {
+#ifdef DIAG_LOG
+        diag_i2s_err++;
+#endif
+        Serial.printf("Warning: I2S write err=%d, wrote %u of %d bytes\n", err, (unsigned)wrote, currentBuffer->length);
+    }
+#endif
+}
+
+// Dedicated playback task: blocking I2S writes live here so the network loop
+// can always receive UDP packets and return ACKs immediately (low RTT, no
+// audio stalls / dropped bursts while DMA is full).
+static void audioPlaybackTask(void* arg) {
+    (void)arg;
+    for (;;) {
+        bool hasData = false;
+        if (audioMutex) xSemaphoreTake(audioMutex, portMAX_DELAY);
+        hasData = (buffersAvailable > 0 && audioBuffers[readIndex].filled);
+        if (audioMutex) xSemaphoreGive(audioMutex);
+
+        if (hasData) {
+            // i2s_channel_write blocks naturally at the real-time audio rate,
+            // so no timer-based scheduling is needed. This avoids playback
+            // drift accumulating into a ~70-100ms ring-buffer backlog.
+            sound_play();
+        } else {
+            sound_play(); // switches LED back to green when queue empties
+            vTaskDelay(pdMS_TO_TICKS(2));
+        }
+    }
 }
 
 void play_continuous_tone() {
@@ -294,19 +706,29 @@ String get_device_name_with_mac() {
     return full_name;
 }
 
+static void appendFirmwareInfo(String& message) {
+    message += "|";
+    message += FIRMWARE_VARIANT;
+    message += "|";
+    message += FIRMWARE_CAPS;
+    message += "|";
+    message += FIRMWARE_VERSION;
+}
+
 void broadcast_device_info() {
     if (!DISCOVERY_ENABLED || !wifi_connected) return;
     
     // Get unique device name (includes MAC address suffix)
     String device_name = get_device_name_with_mac();
     
-    // Create discovery message: "SOUNDSTREAM_DISCOVERY|DEVICE_NAME|IP|PORT"
+    // Create discovery message: "SOUNDSTREAM_DISCOVERY|DEVICE_NAME|IP|PORT[|VARIANT|CAPS]"
     String message = "SOUNDSTREAM_DISCOVERY|";
     message += device_name;
     message += "|";
     message += WiFi.localIP().toString();
     message += "|";
     message += String(PORT);
+    appendFirmwareInfo(message);
     
     // Broadcast to 255.255.255.255
     IPAddress broadcast = IPAddress(255, 255, 255, 255);
@@ -335,13 +757,14 @@ void handle_discovery_request() {
                 // Get unique device name (includes MAC address suffix)
                 String device_name = get_device_name_with_mac();
                 
-                // Create discovery response: "SOUNDSTREAM_DISCOVERY|DEVICE_NAME|IP|PORT"
+                // Create discovery response: "SOUNDSTREAM_DISCOVERY|DEVICE_NAME|IP|PORT[|VARIANT|CAPS]"
                 String response = "SOUNDSTREAM_DISCOVERY|";
                 response += device_name;
                 response += "|";
                 response += WiFi.localIP().toString();
                 response += "|";
                 response += String(PORT);
+                appendFirmwareInfo(response);
                 
                 discovery_udp.beginPacket(remoteIP, remotePort);
                 discovery_udp.print(response);
@@ -354,21 +777,47 @@ void handle_discovery_request() {
 }
 
 void loop() {
-    // Check WiFi connection status
-    if (!wifi_connected || WiFi.status() != WL_CONNECTED) {
-        wifi_connected = false;
-        strip.setPixelColor(0, strip.Color(LED_COLOR_NOT_CONNECTED_R, LED_COLOR_NOT_CONNECTED_G, LED_COLOR_NOT_CONNECTED_B)); // Red = not connected
-        strip.show();
-        Serial.println("WiFi disconnected! Restarting...");
-        delay(WIFI_RECONNECT_DELAY);
-        ESP.restart();
+    unsigned long current_time = millis();
+
+    // Check WiFi connection status with non-blocking reconnect before restarting
+    if (WiFi.status() != WL_CONNECTED) {
+        if (wifi_connected) {
+            wifi_connected = false;
+            reconnect_started_at = current_time;
+            last_reconnect_attempt = 0;
+            set_led_color(LED_COLOR_NOT_CONNECTED_R, LED_COLOR_NOT_CONNECTED_G, LED_COLOR_NOT_CONNECTED_B); // Red = not connected
+            Serial.println("WiFi disconnected! Attempting non-blocking reconnect...");
+        }
+
+        if (current_time - last_reconnect_attempt >= WIFI_RECONNECT_INTERVAL_MS) {
+            last_reconnect_attempt = current_time;
+            WiFi.reconnect();
+            Serial.printf("Reconnecting to WiFi... (%lu/%d ms)\n",
+                          current_time - reconnect_started_at, WIFI_RECONNECT_MAX_MS);
+        }
+
+        if (current_time - reconnect_started_at >= WIFI_RECONNECT_MAX_MS) {
+            Serial.println("WiFi reconnect timed out! Restarting...");
+            delay(WIFI_RECONNECT_DELAY);
+            ESP.restart();
+        }
         return;
+    }
+
+    // Transition back to connected after a transient drop
+    if (!wifi_connected) {
+        wifi_connected = true;
+        reconnect_started_at = 0;
+        last_reconnect_attempt = 0;
+        WiFi.setSleep(false);
+        set_led_color(LED_COLOR_CONNECTED_R, LED_COLOR_CONNECTED_G, LED_COLOR_CONNECTED_B);
+        Serial.print("WiFi reconnected! IP address: ");
+        Serial.println(WiFi.localIP());
     }
 
     // Handle device discovery
     if (DISCOVERY_ENABLED) {
         static unsigned long last_broadcast = 0;
-        unsigned long current_time = millis();
         
         // Periodic broadcast
         if (current_time - last_broadcast >= DISCOVERY_BROADCAST_INTERVAL) {
@@ -380,72 +829,87 @@ void loop() {
         handle_discovery_request();
     }
 
-    static unsigned long last_play_time = 0;
-    char buffer[BUFFER_SIZE];
-    int packetSize = udp.parsePacket();
-
-    // Handle incoming data
-    if (packetSize) {
-        int len = udp.read(buffer, BUFFER_SIZE);
-        if (len > 0 && len == packetSize) {
-            if (add_to_buffer(buffer, len)) {
-                data_received_times++;
-                // Ack
-                if (ACK_ENABLED) {
-                    udp.beginPacket(udp.remoteIP(), udp.remotePort());
-                    udp.write((const uint8_t *)"OK", 2);
-                    udp.endPacket();
-                }
-            } else {
-                Serial.println("Buffer full, dropping packet");
-                strip.setPixelColor(0, strip.Color(LED_COLOR_BUFFER_FULL_R, LED_COLOR_BUFFER_FULL_G, LED_COLOR_BUFFER_FULL_B)); // Orange = buffer full
-                strip.show();
+#ifdef VEST_DUAL_I2S
+    // Runtime crossover control from the PC web server (UDP CONTROL_PORT)
+    int control_size = control_udp.parsePacket();
+    if (control_size > 0) {
+        char control_buf[64];
+        int control_len = control_udp.read(control_buf, sizeof(control_buf) - 1);
+        if (control_len > 0) {
+            control_buf[control_len] = '\0';
+            if (strncmp(control_buf, "CROSSOVER|", 10) == 0) {
+                firmware_crossover_enabled = (control_buf[10] == '1');
             }
         }
     }
+#endif
 
-    // Handle playback timing
-    unsigned long current_time = millis();
-    unsigned long target_interval = (1000 * BUFFER_SIZE) / (SAMPLE_RATE * PLAYBACK_INTERVAL_MULTIPLIER);
-    
-    if (current_time - last_play_time >= target_interval) {
-        last_play_time = current_time;
-        
-        if (ADAPTIVE_PLAYBACK_ENABLED) {
-            // Adaptive playback based on buffer fullness
-            if (buffersAvailable > NUM_BUFFERS * BUFFER_FULL_THRESHOLD_PERCENT / 100) {
-                // Buffer is getting full, play multiple chunks
-                for (int i = 0; i < 3; i++) {
-                    sound_play();
-                }
-                // Reduce interval temporarily
-                target_interval = (1000 * BUFFER_SIZE) / (SAMPLE_RATE * 6);
-            }
-            else if (buffersAvailable > NUM_BUFFERS * BUFFER_MODERATE_THRESHOLD_PERCENT / 100) {
-                // Buffer is moderately full, play two chunks
-                for (int i = 0; i < 2; i++) {
-                    sound_play();
-                }
-                // Slightly reduced interval
-                target_interval = (1000 * BUFFER_SIZE) / (SAMPLE_RATE * 5);
-            }
-            else if (buffersAvailable >= BUFFER_THRESHOLD || data_received_times > 0) {
-                sound_play();
-                // Normal interval
-                target_interval = (1000 * BUFFER_SIZE) / (SAMPLE_RATE * PLAYBACK_INTERVAL_MULTIPLIER);
-            } else {
-                // Output silence if no data
-                char silent_buffer[BUFFER_SIZE] = {0};
-                add_to_buffer(silent_buffer, BUFFER_SIZE);
-                sound_play();
-                Serial.println("Outputting silent sound");
-            }
+    // Recover from a stale lwIP UDP socket (e.g. an ICMP port-unreachable
+    // generated when the PC sender restarts on a new source port). If no
+    // audio packet has arrived for 1.2 s, rebind the UDP socket cleanly.
+    if (current_time - last_audio_packet_ms > 1200) {
+        udp.stop();
+        udp.begin(PORT);
+        last_audio_packet_ms = current_time;
+    }
+
+    char buffer[BUFFER_SIZE];
+    int packetSize = udp.parsePacket();
+
+    // Handle incoming data (drain up to a few packets per loop without starving playback)
+    int drained = 0;
+    while (packetSize > 0 && drained < 4) {
+        drained++;
+        last_audio_packet_ms = millis();
+        if (packetSize > BUFFER_SIZE) {
+#ifdef DIAG_LOG
+            diag_toolarge++;
+#endif
+            Serial.printf("Warning: Packet too large (%d > %d), discarding\n", packetSize, BUFFER_SIZE);
+            udp.flush();
         } else {
-            // Simple playback mode
-            if (buffersAvailable >= BUFFER_THRESHOLD || data_received_times > 0) {
-                sound_play();
+            int len = udp.read(buffer, BUFFER_SIZE);
+            if (len > 0 && len == packetSize) {
+#ifdef DIAG_LOG
+                diag_rx++;
+#endif
+                AddBufferResult res = add_to_buffer(buffer, len);
+                if (res == ADD_OK) {
+                    data_received_times++;
+                    if (ACK_ENABLED) {
+                        // ACK must go out from the same bound socket/port (6666);
+                        // a separate ephemeral sender port gets filtered by the
+                        // Windows host firewall on the PC sender side.
+                        const char* ack_payload = ACK_PAYLOAD;
+                        udp.beginPacket(udp.remoteIP(), udp.remotePort());
+                        udp.write((const uint8_t *)ack_payload, strlen(ack_payload));
+#ifdef DIAG_LOG
+                        int ack_result = udp.endPacket();
+                        if (ack_result) diag_ack++; else diag_ackfail++;
+#else
+                        udp.endPacket();
+#endif
+                    }
+                } else if (res == ADD_BUFFER_FULL) {
+#ifdef DIAG_LOG
+                    diag_full++;
+#else
+                    Serial.println("Buffer full, dropping packet");
+#endif
+                    set_led_color(LED_COLOR_BUFFER_FULL_R, LED_COLOR_BUFFER_FULL_G, LED_COLOR_BUFFER_FULL_B); // Orange = buffer full
+                } else {
+#ifdef DIAG_LOG
+                    diag_invalid++;
+#endif
+                }
+                // ADD_INVALID_AUDIO (e.g. silence when VALIDATE_AUDIO_DATA=true) is ignored without false buffer-full alert
+            } else {
+#ifdef DIAG_LOG
+                diag_badread++;
+#endif
             }
         }
+        packetSize = udp.parsePacket();
     }
 
     // Reset counter periodically
@@ -454,4 +918,37 @@ void loop() {
         last_check = current_time;
         data_received_times = 0;
     }
+
+#ifdef DIAG_NET
+    int diag_sz = diag_udp.parsePacket();
+    if (diag_sz > 0) {
+        char diag_in[32];
+        diag_udp.read(diag_in, sizeof(diag_in) - 1);
+        char diag_out[224];
+        int diag_len = snprintf(
+            diag_out, sizeof(diag_out),
+            "DIAG rx=%lu ack=%lu ackfail=%lu full=%lu invalid=%lu toolarge=%lu badread=%lu i2s_err=%lu heap=%lu avail=%d uavail=%d loops=%lu rssi=%d",
+            diag_rx, diag_ack, diag_ackfail, diag_full, diag_invalid, diag_toolarge,
+            diag_badread, diag_i2s_err, (unsigned long)ESP.getFreeHeap(), (int)buffersAvailable,
+            udp.available(), diag_loops, (int)WiFi.RSSI());
+        diag_udp.beginPacket(diag_udp.remoteIP(), diag_udp.remotePort());
+        diag_udp.write((const uint8_t *)diag_out, (size_t)diag_len);
+        diag_udp.endPacket();
+    }
+    diag_loops++;
+#endif
+#ifdef DIAG_LOG
+#ifndef DIAG_SILENT
+    static unsigned long last_diag = 0;
+    if (current_time - last_diag >= 2000) {
+        last_diag = current_time;
+        Serial.printf("[DIAG] avail=%d uavail=%d rx=%lu ack=%lu ackfail=%lu full=%lu invalid=%lu toolarge=%lu badread=%lu i2s_err=%lu heap=%lu loops=%lu rssi=%d\n",
+                      (int)buffersAvailable, udp.available(), diag_rx, diag_ack, diag_ackfail, diag_full,
+                      diag_invalid, diag_toolarge, diag_badread, diag_i2s_err,
+                      (unsigned long)ESP.getFreeHeap(), diag_loops, (int)WiFi.RSSI());
+        diag_rx = diag_ack = diag_ackfail = diag_full = diag_invalid = diag_toolarge = diag_badread = diag_i2s_err = 0;
+        diag_loops = 0;
+    }
+#endif
+#endif
 }

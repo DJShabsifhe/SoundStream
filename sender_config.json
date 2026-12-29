@@ -4,16 +4,31 @@
     "channels": 1,
     "rate": 8000,
     "chunk": 256,
-    "volume_factor": 2.0,
+    "packet_bytes": 512,
+    "volume_factor": 4.0,
+    "muted": false,
+    "crossover_enabled": false,
+    "crossover_freq": 220,
     "audio_source": "microphone",
+    "last_audio_device_name": "\u626c\u58f0\u5668 (Realtek(R) Audio)",
     "exception_on_overflow": false
   },
   "network": {
-    "socket_timeout": 0.01,
-    "ack_timeout": 0.01,
+    "socket_timeout": 0.05,
+    "ack_timeout": 0.05,
     "queue_maxsize": 4
   },
-  "devices": [],
+  "devices": [
+    {
+      "name": "Vest-2ADC",
+      "ip": "192.168.31.144",
+      "port": 6666,
+      "firmware": "classic",
+      "capabilities": [],
+      "crossover_supported": false,
+      "firmware_version": "0.3"
+    }
+  ],
   "logging": {
     "max_messages": 1000,
     "log_to_file": false,
@@ -21,6 +36,7 @@
   },
   "ui": {
     "refresh_rate": 30,
-    "enable_colors": true
+    "enable_colors": true,
+    "setup_completed": true
   }
 }

@@ -48,6 +48,7 @@ audio_stream = None
 selected_device_index = None
 noise_reduction_enabled = False
 crossover_state = sound_sender.CrossoverState()
+voice_boost_state = sound_sender.VoiceBoostState()
 
 # High-resolution backend spectrum analyzer (rolling 1024-sample window -> 72 log-spaced bins)
 SPECTRUM_FFT_SIZE = 1024
@@ -100,6 +101,7 @@ def _build_stream_status():
         'noise_reduction_available': NOISE_REDUCE_AVAILABLE,
         'volume_factor': sound_sender.VOLUME_FACTOR,
         'muted': sound_sender.MUTED,
+        'voice_boost': sound_sender.VOICE_BOOST_ENABLED,
         'crossover_enabled': sound_sender.CROSSOVER_ENABLED,
         'crossover_freq': sound_sender.CROSSOVER_FREQ,
         'crossover_supported': _firmware_crossover_supported(),
@@ -194,6 +196,7 @@ def _cleanup_streaming_resources(wait_thread=True):
     global audio_stream, streaming_thread
 
     sound_sender.stop_threads = True
+    sound_sender.reset_send_buffer()
     for name, q in list(sound_sender.device_queues.items()):
         try:
             q.put(None, timeout=0.1)
@@ -544,7 +547,7 @@ def set_volume():
             vol = float(data['volume_factor'])
         except (TypeError, ValueError):
             return jsonify({'success': False, 'error': 'Invalid volume value'}), 400
-        vol = max(0.0, min(4.0, vol))
+        vol = max(0.0, min(sound_sender.MAX_VOLUME_FACTOR, vol))
         sound_sender.VOLUME_FACTOR = vol
         sound_sender.config['audio']['volume_factor'] = vol
         changed = True
@@ -555,6 +558,13 @@ def set_volume():
         sound_sender.config['audio']['muted'] = muted
         changed = True
 
+    if 'voice_boost' in data:
+        enabled = bool(data['voice_boost'])
+        sound_sender.VOICE_BOOST_ENABLED = enabled
+        sound_sender.config['audio']['voice_boost'] = enabled
+        voice_boost_state.reset()
+        changed = True
+
     if changed:
         sound_sender.save_config(sound_sender.config)
         _emit_stream_status()
@@ -563,6 +573,7 @@ def set_volume():
         'success': True,
         'volume_factor': sound_sender.VOLUME_FACTOR,
         'muted': sound_sender.MUTED,
+        'voice_boost': sound_sender.VOICE_BOOST_ENABLED,
     })
 
 
@@ -665,8 +676,10 @@ def start_streaming():
             sound_sender.stop_threads = False
             sound_sender.device_queues.clear()
             sound_sender.device_threads.clear()
+            sound_sender.reset_send_buffer()
             sound_sender.reset_device_stats()
             crossover_state.reset()
+            voice_boost_state.reset()
 
             for device in list(sound_sender.DEVICES):
                 _start_sender_thread_for_device(device)
@@ -812,6 +825,8 @@ def audio_streaming_worker():
                 sample_rate=sound_sender.RATE,
                 volume_factor=sound_sender.VOLUME_FACTOR,
                 muted=sound_sender.MUTED,
+                voice_boost=sound_sender.VOICE_BOOST_ENABLED,
+                voice_state=voice_boost_state,
                 crossover_enabled=sender_crossover,
                 crossover_freq=sound_sender.CROSSOVER_FREQ,
                 filter_state=crossover_state,

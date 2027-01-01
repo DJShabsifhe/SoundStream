@@ -107,6 +107,15 @@ static unsigned long diag_toolarge = 0;
 static unsigned long diag_badread = 0;
 static unsigned long diag_i2s_err = 0;
 static unsigned long diag_loops = 0;
+static unsigned long diag_rebind = 0;
+static unsigned long diag_gaps = 0;
+static unsigned long diag_max_gap_ms = 0;
+static unsigned long diag_underruns = 0;
+static unsigned int diag_min_avail = 0xFFFFFFFFu;
+static unsigned int diag_max_avail = 0;
+static unsigned long diag_last_rx_ms = 0;
+static bool diag_have_rx = false;
+static bool diag_underrun_latched = false;
 #endif
 
 void setup_i2s();
@@ -670,6 +679,20 @@ static void audioPlaybackTask(void* arg) {
             sound_play(); // switches LED back to green when queue empties
             vTaskDelay(pdMS_TO_TICKS(2));
         }
+#ifdef DIAG_LOG
+        {
+            int av = buffersAvailable;
+            if ((unsigned int)av < diag_min_avail) diag_min_avail = (unsigned int)av;
+            if ((unsigned int)av > diag_max_avail) diag_max_avail = (unsigned int)av;
+            if (hasData) {
+                diag_underrun_latched = false;
+            } else if (diag_have_rx && !diag_underrun_latched &&
+                       (millis() - last_audio_packet_ms) < 300) {
+                diag_underruns++;
+                diag_underrun_latched = true;
+            }
+        }
+#endif
     }
 }
 
@@ -848,19 +871,38 @@ void loop() {
     // generated when the PC sender restarts on a new source port). If no
     // audio packet has arrived for 1.2 s, rebind the UDP socket cleanly.
     if (current_time - last_audio_packet_ms > 1200) {
+#ifdef DIAG_LOG
+        diag_rebind++;
+#endif
         udp.stop();
         udp.begin(PORT);
         last_audio_packet_ms = current_time;
     }
 
     char buffer[BUFFER_SIZE];
-    int packetSize = udp.parsePacket();
 
-    // Handle incoming data (drain up to a few packets per loop without starving playback)
-    int drained = 0;
-    while (packetSize > 0 && drained < 4) {
-        drained++;
-        last_audio_packet_ms = millis();
+    // Handle incoming data (drain up to a few packets per loop without starving playback).
+    // Only call parsePacket() at the top of the loop. Calling it once more after the
+    // 4-packet limit can prefetch a datagram into NetworkUDP's internal rx_buffer and
+    // then return 0 on subsequent calls, stalling audio until the 1.2s socket rebind.
+    for (int drained = 0; drained < 4; ++drained) {
+        int packetSize = udp.parsePacket();
+        if (packetSize <= 0) {
+            break;
+        }
+        unsigned long rx_ms = millis();
+#ifdef DIAG_LOG
+        if (diag_have_rx) {
+            unsigned long gap_ms = rx_ms - diag_last_rx_ms;
+            if (gap_ms > 30) {
+                diag_gaps++;
+                if (gap_ms > diag_max_gap_ms) diag_max_gap_ms = gap_ms;
+            }
+        }
+        diag_have_rx = true;
+        diag_last_rx_ms = rx_ms;
+#endif
+        last_audio_packet_ms = rx_ms;
         if (packetSize > BUFFER_SIZE) {
 #ifdef DIAG_LOG
             diag_toolarge++;
@@ -909,7 +951,6 @@ void loop() {
 #endif
             }
         }
-        packetSize = udp.parsePacket();
     }
 
     // Reset counter periodically
@@ -942,11 +983,16 @@ void loop() {
     static unsigned long last_diag = 0;
     if (current_time - last_diag >= 2000) {
         last_diag = current_time;
-        Serial.printf("[DIAG] avail=%d uavail=%d rx=%lu ack=%lu ackfail=%lu full=%lu invalid=%lu toolarge=%lu badread=%lu i2s_err=%lu heap=%lu loops=%lu rssi=%d\n",
-                      (int)buffersAvailable, udp.available(), diag_rx, diag_ack, diag_ackfail, diag_full,
+        Serial.printf("[DIAG] avail=%d minav=%u maxav=%u under=%lu gaps=%lu maxgap=%lu rebind=%lu rx=%lu ack=%lu ackfail=%lu full=%lu invalid=%lu toolarge=%lu badread=%lu i2s_err=%lu heap=%lu rssi=%d\n",
+                      (int)buffersAvailable, diag_min_avail, diag_max_avail, diag_underruns,
+                      diag_gaps, diag_max_gap_ms, diag_rebind,
+                      diag_rx, diag_ack, diag_ackfail, diag_full,
                       diag_invalid, diag_toolarge, diag_badread, diag_i2s_err,
-                      (unsigned long)ESP.getFreeHeap(), diag_loops, (int)WiFi.RSSI());
+                      (unsigned long)ESP.getFreeHeap(), (int)WiFi.RSSI());
         diag_rx = diag_ack = diag_ackfail = diag_full = diag_invalid = diag_toolarge = diag_badread = diag_i2s_err = 0;
+        diag_rebind = diag_gaps = diag_max_gap_ms = diag_underruns = 0;
+        diag_min_avail = 0xFFFFFFFFu;
+        diag_max_avail = 0;
         diag_loops = 0;
     }
 #endif

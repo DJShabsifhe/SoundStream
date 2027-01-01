@@ -1,6 +1,6 @@
 {
   "name": "embracing-stage-box",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "拾聪 EMBRACING Stage Box 桌面控制端",
   "main": "main.js",
   "author": "EMBRACING",
@@ -9,10 +9,10 @@
   "scripts": {
     "start": "electron .",
     "build:backend": "python scripts/build_backend.py",
-    "dist": "npm run build:backend && electron-builder",
-    "dist:win": "npm run build:backend && electron-builder --win",
-    "dist:mac": "npm run build:backend && electron-builder --mac",
-    "dist:linux": "npm run build:backend && electron-builder --linux"
+    "dist": "npm run build:backend && electron-builder --publish never",
+    "dist:win": "npm run build:backend && electron-builder --win --publish never",
+    "dist:mac": "npm run build:backend && electron-builder --mac --publish never",
+    "dist:linux": "npm run build:backend && electron-builder --linux --publish never"
   },
   "devDependencies": {
     "electron": "^37.0.0",
@@ -21,6 +21,7 @@
   "build": {
     "appId": "com.embracing.stagebox",
     "productName": "EMBRACING Stage Box",
+    "copyright": "Copyright © 2026 拾聪 EMBRACING. All rights reserved.",
     "artifactName": "${productName}-${version}-${os}-${arch}.${ext}",
     "directories": {
       "output": "release"
@@ -59,7 +60,13 @@
       "target": [
         "dmg"
       ],
-      "category": "public.app-category.utilities"
+      "category": "public.app-category.utilities",
+      "identity": "-",
+      "hardenedRuntime": false,
+      "extendInfo": {
+        "NSLocalNetworkUsageDescription": "拾聪 EMBRACING Stage Box 需要访问本地网络，以发现并连接同一 Wi-Fi 下的振动背心。",
+        "NSMicrophoneUsageDescription": "拾聪 EMBRACING Stage Box 需要使用麦克风采集声音并发送到振动背心。"
+      }
     },
     "linux": {
       "icon": "build/icon.png",

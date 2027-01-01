@@ -2,9 +2,18 @@ name: Build Desktop App
 
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v0.2.1); leave empty to only build artifacts'
+        required: false
+        default: ''
+        type: string
   push:
     tags:
       - 'v*'
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -14,10 +23,13 @@ jobs:
         include:
           - os: windows-latest
             script: dist:win
-          - os: macos-latest
+            artifact: windows-x64
+          - os: macos-15
             script: dist:mac
-          - os: ubuntu-latest
-            script: dist:linux
+            artifact: mac-arm64
+          - os: macos-15-intel
+            script: dist:mac
+            artifact: mac-x64
     runs-on: ${{ matrix.os }}
 
     steps:
@@ -33,10 +45,6 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install Linux build packages
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y python3-venv libpulse0
-
       - name: Install desktop dependencies
         working-directory: desktop
         run: |
@@ -51,10 +59,37 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: desktop-${{ matrix.os }}
+          name: desktop-${{ matrix.artifact }}
           path: |
             desktop/release/*.exe
             desktop/release/*.dmg
-            desktop/release/*.AppImage
-            desktop/release/*.deb
-          if-no-files-found: ignore
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "Publishing release $TAG"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "EMBRACING Stage Box $TAG" --generate-notes
+          fi
+          while IFS= read -r -d '' f; do
+            echo "Uploading $f"
+            gh release upload "$TAG" "$f" --clobber
+          done < <(find artifacts -type f \( -name '*.exe' -o -name '*.dmg' \) -print0)

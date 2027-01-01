@@ -49,6 +49,9 @@ else:
 log_messages = deque(maxlen=1000)  # Store last 1000 messages
 log_lock = threading.Lock()
 
+# Maximum software gain applied by the PC sender
+MAX_VOLUME_FACTOR = 8.0
+
 # Default configuration
 DEFAULT_CONFIG = {
     "audio": {
@@ -59,6 +62,7 @@ DEFAULT_CONFIG = {
         "packet_bytes": 512,
         "volume_factor": 2.0,
         "muted": False,
+        "voice_boost": True,
         "crossover_enabled": False,
         "crossover_freq": 220,
         "audio_source": "blackhole",
@@ -107,8 +111,9 @@ def sanitize_config(cfg):
     audio_cfg['packet_bytes'] = max(4, packet_bytes)
 
     volume = float(audio_cfg.get('volume_factor', 2.0))
-    audio_cfg['volume_factor'] = max(0.0, min(4.0, volume))
+    audio_cfg['volume_factor'] = max(0.0, min(MAX_VOLUME_FACTOR, volume))
     audio_cfg['muted'] = bool(audio_cfg.get('muted', False))
+    audio_cfg['voice_boost'] = bool(audio_cfg.get('voice_boost', True))
     audio_cfg['crossover_enabled'] = bool(audio_cfg.get('crossover_enabled', False))
     crossover_freq = int(audio_cfg.get('crossover_freq', 220))
     max_freq = max(100, audio_cfg['rate'] // 2 - 100)
@@ -208,6 +213,7 @@ CHUNK = config['audio']['chunk']
 PACKET_BYTES = config['audio']['packet_bytes']
 VOLUME_FACTOR = config['audio']['volume_factor']
 MUTED = config['audio']['muted']
+VOICE_BOOST_ENABLED = config['audio']['voice_boost']
 CROSSOVER_ENABLED = config['audio']['crossover_enabled']
 CROSSOVER_FREQ = config['audio']['crossover_freq']
 AUDIO_SOURCE = config['audio']['audio_source']
@@ -228,7 +234,7 @@ UI_ENABLE_COLORS = config['ui']['enable_colors']
 def sync_globals_from_config():
     """Refresh module-level globals after config changes."""
     global DEVICES, FORMAT, CHANNELS, RATE, CHUNK, PACKET_BYTES
-    global VOLUME_FACTOR, MUTED, CROSSOVER_ENABLED, CROSSOVER_FREQ
+    global VOLUME_FACTOR, MUTED, VOICE_BOOST_ENABLED, CROSSOVER_ENABLED, CROSSOVER_FREQ
     global AUDIO_SOURCE, LAST_AUDIO_DEVICE_NAME, EXCEPTION_ON_OVERFLOW
     global SOCKET_TIMEOUT, ACK_TIMEOUT, QUEUE_MAXSIZE
     global LOG_MAX_MESSAGES, LOG_TO_FILE, LOG_FILE_PATH
@@ -244,6 +250,7 @@ def sync_globals_from_config():
     PACKET_BYTES = config['audio']['packet_bytes']
     VOLUME_FACTOR = config['audio']['volume_factor']
     MUTED = config['audio']['muted']
+    VOICE_BOOST_ENABLED = config['audio']['voice_boost']
     CROSSOVER_ENABLED = config['audio']['crossover_enabled']
     CROSSOVER_FREQ = config['audio']['crossover_freq']
     AUDIO_SOURCE = config['audio']['audio_source']
@@ -306,6 +313,7 @@ def _new_device_stat(name):
         'last_rtt_ms': None,
         'avg_rtt_ms': None,
         'last_error': None,
+        'last_error_time': 0.0,
         'last_drop_time': 0.0,
         # Rolling 5-second link quality window
         'window_start': time.time(),
@@ -347,6 +355,8 @@ def get_device_stats(is_streaming=True):
 
             if not is_streaming:
                 status = 'ready'
+            elif st['status'] == 'error' and st.get('last_error') and (now - st.get('last_error_time', 0.0)) < 2.0:
+                status = 'error'
             elif st['last_ack_time'] is not None and (now - st['last_ack_time']) > 3.0:
                 status = 'timeout'
             elif st['consecutive_timeouts'] >= 3 and (st['last_ack_time'] is None or (now - st['last_ack_time']) > 1.5):
@@ -411,11 +421,85 @@ class CrossoverState:
         self.lp1 = 0.0
         self.lp2 = 0.0
 
+
+class VoiceBoostState:
+    """Stateful peaking-EQ voice enhancer (broad speech-band emphasis).
+
+    Two RBJ peaking biquads emphasize ~300-3400 Hz (speech formants) relative
+    to bass/treble so voices drive the vest noticeably harder without needing
+    unbounded broadband gain.
+    """
+
+    BANDS = (
+        (1150.0, 0.55, 12.0),  # warm body / speech fundamentals
+        (2800.0, 0.90, 5.0),   # presence / consonant clarity
+    )
+
+    def __init__(self):
+        self._rate = None
+        self._bands = []
+        self.reset()
+
+    def reset(self):
+        for band in self._bands:
+            band['z1'] = 0.0
+            band['z2'] = 0.0
+
+    @staticmethod
+    def _peaking_coeffs(rate, freq, q, gain_db):
+        w0 = 2.0 * math.pi * freq / rate
+        alpha = math.sin(w0) / (2.0 * q)
+        cos_w0 = math.cos(w0)
+        a = 10.0 ** (gain_db / 40.0)
+        b0 = 1.0 + alpha * a
+        b1 = -2.0 * cos_w0
+        b2 = 1.0 - alpha * a
+        a0 = 1.0 + alpha / a
+        a1 = -2.0 * cos_w0
+        a2 = 1.0 - alpha / a
+        return b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0
+
+    def _configure(self, rate):
+        self._rate = rate
+        self._bands = []
+        for freq, q, gain_db in self.BANDS:
+            f = max(60.0, min(float(freq), rate * 0.45))
+            b0, b1, b2, a1, a2 = self._peaking_coeffs(rate, f, q, gain_db)
+            self._bands.append({'b': (b0, b1, b2), 'a': (a1, a2), 'z1': 0.0, 'z2': 0.0})
+
+    def process(self, samples, rate):
+        if self._rate != rate:
+            self._configure(rate)
+        if not self._bands:
+            return samples
+        values = samples.astype(np.float32).tolist()
+        for band in self._bands:
+            b0, b1, b2 = band['b']
+            a1, a2 = band['a']
+            z1 = band['z1']
+            z2 = band['z2']
+            for i, x in enumerate(values):
+                y = b0 * x + z1
+                z1 = b1 * x - a1 * y + z2
+                z2 = b2 * x - a2 * y
+                values[i] = y
+            band['z1'] = z1
+            band['z2'] = z2
+        return np.asarray(values, dtype=np.float32)
+
+
+def _soft_limit(samples):
+    """Smooth tanh saturation: keeps loudness high with less harsh clipping."""
+    return np.tanh(samples / 32768.0) * 32767.0
+
+
 def process_audio_chunk(
     audio_bytes,
     sample_rate=None,
     volume_factor=None,
     muted=None,
+    voice_boost=None,
+    voice_state=None,
     crossover_enabled=None,
     crossover_freq=None,
     filter_state=None,
@@ -430,6 +514,7 @@ def process_audio_chunk(
     rate = RATE if sample_rate is None else sample_rate
     vol = VOLUME_FACTOR if volume_factor is None else volume_factor
     is_muted = MUTED if muted is None else muted
+    use_voice_boost = VOICE_BOOST_ENABLED if voice_boost is None else bool(voice_boost)
     use_crossover = CROSSOVER_ENABLED if crossover_enabled is None else crossover_enabled
     cutoff = CROSSOVER_FREQ if crossover_freq is None else crossover_freq
 
@@ -463,6 +548,11 @@ def process_audio_chunk(
 
     scaled = mono_f * float(vol)
 
+    if use_voice_boost and rate > 0:
+        if voice_state is None:
+            voice_state = VoiceBoostState()
+        scaled = voice_state.process(scaled, rate)
+
     if use_crossover and rate > 0:
         if filter_state is None:
             filter_state = CrossoverState()
@@ -485,21 +575,21 @@ def process_audio_chunk(
 
         left = np.array(left_list, dtype=np.float32)
         right = np.array(right_list, dtype=np.float32)
-        left_clipped = np.clip(left, -32768.0, 32767.0).astype(np.int16)
-        right_clipped = np.clip(right, -32768.0, 32767.0).astype(np.int16)
+        left_clipped = _soft_limit(left).astype(np.int16)
+        right_clipped = _soft_limit(right).astype(np.int16)
 
         stereo = np.empty(num_samples * 2, dtype=np.int16)
         stereo[0::2] = left_clipped   # Left channel: low frequency (chest)
         stereo[1::2] = right_clipped  # Right channel: mid/high frequency (clavicle)
 
-        combined_clipped = np.clip(left + right, -32768.0, 32767.0).astype(np.int16)
+        combined_clipped = _soft_limit(left + right).astype(np.int16)
         out_rms = float(min(np.sqrt(np.mean(combined_clipped.astype(np.float32) ** 2)) / 32768.0, 1.0))
         out_peak = float(min(np.abs(combined_clipped.astype(np.float32)).max() / 32768.0, 1.0))
         low_rms = float(min(np.sqrt(np.mean(left_clipped.astype(np.float32) ** 2)) / 32768.0, 1.0))
         high_rms = float(min(np.sqrt(np.mean(right_clipped.astype(np.float32) ** 2)) / 32768.0, 1.0))
         display_arr = combined_clipped
     else:
-        clipped = np.clip(scaled, -32768.0, 32767.0).astype(np.int16)
+        clipped = _soft_limit(scaled).astype(np.int16)
         stereo = np.repeat(clipped, 2)
         out_rms = float(min(np.sqrt(np.mean(clipped.astype(np.float32) ** 2)) / 32768.0, 1.0))
         out_peak = float(min(np.abs(clipped.astype(np.float32)).max() / 32768.0, 1.0))
@@ -548,6 +638,8 @@ def device_sender_thread(device):
     last_reported_status = None
     ack_expiry_s = max(ACK_TIMEOUT * 10.0, 0.5)
     last_control_sent = 0.0
+    last_send_error_log = 0.0
+    last_socket_reset = 0.0
 
     def send_control_if_due(force=False):
         nonlocal last_control_sent
@@ -667,6 +759,50 @@ def device_sender_thread(device):
     next_send_time = time.perf_counter()
     try:
         send_control_if_due(force=True)
+
+        # Pre-fill the receiver's ring buffer with a short silence cushion.
+        # Sender and I2S playback rates are nearly equal, so the ring normally
+        # hovers near empty and any 100-300 ms Wi-Fi gap causes an audible/feelable
+        # underrun. Pushing silence at 3x realtime fills ~1.25 s of jitter cushion
+        # before live audio starts. Latency increases, but stability improves a lot.
+        if q is not None and not stop_threads:
+            try:
+                prefill_bytes = max(4, (min(int(PACKET_BYTES), 512) // 4) * 4)
+                if prefill_bytes >= 4:
+                    prefill_dur = (prefill_bytes / 4.0) / max(1, RATE)
+                    prefill_target = int(round(1.25 / prefill_dur))
+                    prefill_target = max(1, min(80, prefill_target))
+                    speed = 3.0
+                    prefill_count = int(math.ceil(prefill_target * speed / (speed - 1.0)))
+                    prefill_interval = max(0.001, prefill_dur / speed)
+                    prefill_payload = b'\x00' * prefill_bytes
+                    for _ in range(prefill_count):
+                        if stop_threads:
+                            break
+                        try:
+                            sent_perf = time.perf_counter()
+                            sock.sendto(prefill_payload, target)
+                            pending_acks.append(sent_perf)
+                            with stats_lock:
+                                st = device_stats.setdefault(device_name, _new_device_stat(device_name))
+                                st['packets_sent'] += 1
+                                st['window_sent'] = st.get('window_sent', 0) + 1
+                        except Exception:
+                            break
+                        drain_acks()
+                        wait = prefill_interval - (time.perf_counter() - sent_perf)
+                        if wait > 0:
+                            try:
+                                select.select([sock], [], [], wait)
+                            except (OSError, ValueError):
+                                time.sleep(wait)
+                            drain_acks()
+                    if prefill_count > 0:
+                        log_message(f"Pre-filled {prefill_bytes}B cushion for {device_name}")
+            except Exception:
+                pass
+        next_send_time = time.perf_counter()
+
         while not stop_threads and q is not None:
             send_control_if_due()
             chunk = None
@@ -722,11 +858,32 @@ def device_sender_thread(device):
                     st['packets_dropped'] += 1
                     st['last_error'] = 'Send buffer full'
             except Exception as e:
+                err_now = time.time()
                 with stats_lock:
                     st = device_stats.setdefault(device_name, _new_device_stat(device_name))
                     st['last_error'] = str(e)
+                    st['last_error_time'] = err_now
                     st['status'] = 'error'
-                log_message(f"Error sending to {device_name}: {e}")
+                if err_now - last_send_error_log >= 1.0:
+                    last_send_error_log = err_now
+                    log_message(f"Error sending to {device_name}: {e}")
+                # A long-lived UDP socket can stay stuck on a stale route error
+                # (e.g. EHOSTUNREACH after a Wi-Fi/route change). Reopen it
+                # periodically while errors persist so sending can recover.
+                if err_now - last_socket_reset >= 1.0:
+                    last_socket_reset = err_now
+                    try:
+                        new_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                        new_sock.setblocking(False)
+                        old_sock = sock
+                        sock = new_sock
+                        device_sockets[device_name] = new_sock
+                        try:
+                            old_sock.close()
+                        except OSError:
+                            pass
+                    except OSError:
+                        pass
 
             sent_now = time.perf_counter()
             if sent_now - next_send_time > 0.05:
@@ -777,6 +934,8 @@ def list_audio_devices():
         except Exception:
             all_mics = []
 
+        virtual_tokens = ('soundflower', 'blackhole', 'vb-cable', 'cable output', 'loopback')
+
         idx = LOOPBACK_INDEX_BASE
         for mic in all_mics:
             if getattr(mic, 'isloopback', False):
@@ -791,17 +950,20 @@ def list_audio_devices():
                 })
                 idx += 1
 
-        # Physical microphones via soundcard (works without PyAudio in packaged app)
+        # Physical microphones + virtual loopback devices (BlackHole/Soundflower)
+        # via soundcard. Works without PyAudio in the packaged app; virtual device
+        # names must still be flagged so auto-setup prefers them for system audio.
         mic_idx = SOUNDCARD_MIC_INDEX_BASE
         for mic in all_mics:
             if getattr(mic, 'isloopback', False):
                 continue
+            lower_name = str(mic.name).lower()
             devices.append({
                 'index': mic_idx,
                 'id': mic.id,
                 'name': mic.name,
                 'raw_name': mic.name,
-                'is_virtual': False,
+                'is_virtual': any(tok in lower_name for tok in virtual_tokens),
                 'is_loopback': False,
                 'is_soundcard': True,
             })
@@ -937,17 +1099,29 @@ def select_audio_device():
 stream = None
 device_index = None
 
-def send(data):
-    total_len = len(data)
-    packet_size = max(4, (int(PACKET_BYTES) // 4) * 4)
-    current_len = 0
+_packet_buffer = bytearray()
 
-    while current_len < total_len:
-        chunk = data[current_len:current_len + packet_size]
-        if len(chunk) % 4 != 0:
-            chunk = chunk[:(len(chunk) // 4) * 4]
-        if not chunk:
-            break
+
+def reset_send_buffer():
+    """Clear any partial packet bytes (call when a stream starts/stops)."""
+    global _packet_buffer
+    _packet_buffer = bytearray()
+
+
+def send(data):
+    """Coalesce PCM into fixed-size UDP packets.
+
+    Loopback capture delivers small chunks (~340 bytes / 10ms). Sending each
+    one as its own UDP datagram creates ~94 packets/s; coalescing up to
+    PACKET_BYTES (512 bytes = 16ms) cuts that to 62.5 packets/s, reducing
+    Wi-Fi airtime and loss/jitter.
+    """
+    packet_size = max(4, (int(PACKET_BYTES) // 4) * 4)
+    _packet_buffer.extend(data)
+
+    while len(_packet_buffer) >= packet_size:
+        chunk = bytes(_packet_buffer[:packet_size])
+        del _packet_buffer[:packet_size]
 
         # Queue the chunk for all devices without stalling the capture loop
         for device in list(DEVICES):
@@ -969,8 +1143,6 @@ def send(data):
                     st['status'] = 'buffer_full'
                 if should_log:
                     log_message(f"Queue full for {name}, dropping chunk")
-
-        current_len += packet_size
 
 def toggle_input_source(stdscr):
     """Toggle between BlackHole and Microphone input"""
@@ -1795,8 +1967,10 @@ def send_audio(stdscr):
     stop_threads = False
     device_queues.clear()
     device_threads.clear()
+    reset_send_buffer()
     reset_device_stats()
     crossover_state = CrossoverState()
+    voice_state = VoiceBoostState()
     
     for device in DEVICES:
         device_queues[device['name']] = Queue(maxsize=QUEUE_MAXSIZE)
@@ -1827,6 +2001,8 @@ def send_audio(stdscr):
                 sample_rate=RATE,
                 volume_factor=VOLUME_FACTOR,
                 muted=MUTED,
+                voice_boost=VOICE_BOOST_ENABLED,
+                voice_state=voice_state,
                 crossover_enabled=CROSSOVER_ENABLED,
                 crossover_freq=CROSSOVER_FREQ,
                 filter_state=crossover_state,

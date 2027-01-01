@@ -20,7 +20,7 @@ const char* password = "somepassword";
 #define SAMPLE_RATE 8000          // Sample rate in Hz (8000, 16000, 22050, 44100, 48000)
 #define SAMPLE_BITS 16            // Bits per sample (16 or 32)
 #define BUFFER_SIZE 512           // Audio buffer size in bytes
-#define NUM_BUFFERS 16            // Number of circular buffers
+#define NUM_BUFFERS 128           // Number of circular buffers (larger jitter buffer for stability)
 #define BUFFER_THRESHOLD 2        // Minimum buffers before starting playback
 
 // I2S Configuration

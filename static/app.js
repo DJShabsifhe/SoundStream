@@ -7,6 +7,7 @@ let audioDevices = [];
 let isStreaming = false;
 let isMuted = false;
 let crossoverEnabled = false;
+let voiceBoostEnabled = true;
 let crossoverFreq = 220;
 let streamCrossoverSupported = false;
 let sampleRate = 8000;
@@ -695,6 +696,13 @@ function applyStreamStatus(status) {
     if (status.noise_reduction_available === false) nrToggle.disabled = true;
   }
 
+  const voiceToggle = document.getElementById('voiceBoostToggle');
+  if (voiceToggle) {
+    if (typeof status.voice_boost === 'boolean') voiceBoostEnabled = status.voice_boost;
+    voiceToggle.checked = Boolean(voiceBoostEnabled);
+  }
+
+
   renderDevices();
 }
 
@@ -742,6 +750,7 @@ function setupEventListeners() {
   document.getElementById('volumeSlider')?.addEventListener('input', (e) => onVolumeInput(e.target.value));
   document.getElementById('crossoverToggle')?.addEventListener('change', (e) => setCrossover(e.target.checked));
   document.getElementById('noiseReductionToggle')?.addEventListener('change', toggleNoiseReduction);
+  document.getElementById('voiceBoostToggle')?.addEventListener('change', toggleVoiceBoost);
 
   document.getElementById('audioDeviceSelect')?.addEventListener('change', (e) => {
     const setupSel = document.getElementById('setupAudioSelect');
@@ -829,6 +838,29 @@ function onVolumeInput(rawValue) {
       /* ignore transient */
     }
   }, 80);
+}
+
+async function toggleVoiceBoost(e) {
+  const next = Boolean(e.target.checked);
+  try {
+    const res = await fetch(`${API_BASE}/api/audio/volume`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ voice_boost: next }),
+    });
+    const result = await res.json();
+    if (result.success) {
+      voiceBoostEnabled = Boolean(result.voice_boost);
+      e.target.checked = voiceBoostEnabled;
+      showToast(voiceBoostEnabled ? '已开启人声增强' : '已关闭人声增强');
+    } else {
+      e.target.checked = !next;
+      showToast(result.error || '设置失败');
+    }
+  } catch {
+    e.target.checked = !next;
+    showToast('设置失败');
+  }
 }
 
 async function toggleMute() {

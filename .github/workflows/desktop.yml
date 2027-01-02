@@ -24,7 +24,7 @@ jobs:
           - os: windows-latest
             script: dist:win
             artifact: windows-x64
-          - os: macos-15
+          - os: macos-26
             script: dist:mac
             artifact: mac-arm64
           - os: macos-15-intel

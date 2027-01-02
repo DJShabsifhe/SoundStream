@@ -47,6 +47,10 @@ streaming_thread = None
 audio_stream = None
 selected_device_index = None
 noise_reduction_enabled = False
+test_tone_channel = None
+test_tone_until = 0.0
+test_tone_start = 0.0
+test_tone_phase = 0.0
 crossover_state = sound_sender.CrossoverState()
 voice_boost_state = sound_sender.VoiceBoostState()
 
@@ -102,6 +106,9 @@ def _build_stream_status():
         'volume_factor': sound_sender.VOLUME_FACTOR,
         'muted': sound_sender.MUTED,
         'voice_boost': sound_sender.VOICE_BOOST_ENABLED,
+        'low_latency': sound_sender.LOW_LATENCY_MODE,
+        'chest_gain': sound_sender.CHEST_GAIN,
+        'shoulder_gain': sound_sender.SHOULDER_GAIN,
         'crossover_enabled': sound_sender.CROSSOVER_ENABLED,
         'crossover_freq': sound_sender.CROSSOVER_FREQ,
         'crossover_supported': _firmware_crossover_supported(),
@@ -387,6 +394,7 @@ def update_device(index):
         'name': device_data.get('name', current['name']),
         'ip': device_data.get('ip', current['ip']),
         'port': device_data.get('port', current['port']),
+        'volume': device_data.get('volume', current.get('volume', 1.0)),
     }
     clean, err = sound_sender.validate_device(merged)
     if err:
@@ -405,7 +413,8 @@ def update_device(index):
         if existing['name'] == clean['name']:
             return jsonify({'success': False, 'error': f"Device name '{clean['name']}' is already in use"}), 400
 
-    sound_sender.DEVICES[index] = clean
+    current.clear()
+    current.update(clean)
     sound_sender.config['devices'] = sound_sender.DEVICES
 
     if sound_sender.save_config(sound_sender.config):
@@ -565,6 +574,13 @@ def set_volume():
         voice_boost_state.reset()
         changed = True
 
+    if 'low_latency' in data:
+        enabled = bool(data['low_latency'])
+        sound_sender.LOW_LATENCY_MODE = enabled
+        sound_sender.config['audio']['low_latency'] = enabled
+        web_log_message(f"Latency mode: {'low latency' if enabled else 'stable'} (applies on next start)")
+        changed = True
+
     if changed:
         sound_sender.save_config(sound_sender.config)
         _emit_stream_status()
@@ -574,13 +590,16 @@ def set_volume():
         'volume_factor': sound_sender.VOLUME_FACTOR,
         'muted': sound_sender.MUTED,
         'voice_boost': sound_sender.VOICE_BOOST_ENABLED,
+        'low_latency': sound_sender.LOW_LATENCY_MODE,
     })
 
 
 @app.route('/api/audio/crossover', methods=['POST'])
 def set_crossover():
-    """Toggle chest / shoulder crossover for 3-amplifier (dual-I2S) vests."""
+    """Crossover enable/frequency and chest/shoulder gain control (V2 hardware)."""
     data = request.json or {}
+    changed_control = False
+
     if 'enabled' in data:
         enabled = bool(data['enabled'])
         if enabled and not _firmware_crossover_supported():
@@ -593,19 +612,37 @@ def set_crossover():
         sound_sender.config['audio']['crossover_enabled'] = enabled
         if not enabled:
             crossover_state.reset()
-        for dev in list(sound_sender.DEVICES):
-            sound_sender.send_device_crossover_control(dev, enabled)
+        changed_control = True
         web_log_message(f"Dual-channel crossover {'enabled' if enabled else 'disabled'}")
 
     if 'freq' in data:
         try:
-            freq = int(data['freq'])
+            freq = int(float(data['freq']))
         except (TypeError, ValueError):
             return jsonify({'success': False, 'error': 'Invalid crossover frequency'}), 400
         max_freq = max(100, sound_sender.RATE // 2 - 100)
         freq = max(60, min(max_freq, freq))
         sound_sender.CROSSOVER_FREQ = freq
         sound_sender.config['audio']['crossover_freq'] = freq
+        changed_control = True
+
+    if 'chest_gain' in data or 'shoulder_gain' in data:
+        try:
+            if 'chest_gain' in data:
+                cg = float(data['chest_gain'])
+                sound_sender.CHEST_GAIN = max(0.0, min(3.0, cg))
+                sound_sender.config['audio']['chest_gain'] = sound_sender.CHEST_GAIN
+            if 'shoulder_gain' in data:
+                sg = float(data['shoulder_gain'])
+                sound_sender.SHOULDER_GAIN = max(0.0, min(3.0, sg))
+                sound_sender.config['audio']['shoulder_gain'] = sound_sender.SHOULDER_GAIN
+        except (TypeError, ValueError):
+            return jsonify({'success': False, 'error': 'Invalid gain value'}), 400
+        changed_control = True
+
+    if changed_control:
+        for dev in list(sound_sender.DEVICES):
+            sound_sender.send_device_crossover_control(dev, sound_sender.CROSSOVER_ENABLED)
 
     sound_sender.save_config(sound_sender.config)
     _emit_stream_status()
@@ -613,8 +650,28 @@ def set_crossover():
         'success': True,
         'crossover_enabled': sound_sender.CROSSOVER_ENABLED,
         'crossover_freq': sound_sender.CROSSOVER_FREQ,
+        'chest_gain': sound_sender.CHEST_GAIN,
+        'shoulder_gain': sound_sender.SHOULDER_GAIN,
         'crossover_supported': _firmware_crossover_supported(),
     })
+
+
+@app.route('/api/audio/test', methods=['POST'])
+def play_test_tone():
+    """Inject a short hardware-test tone into the running stream."""
+    global test_tone_channel, test_tone_until, test_tone_start, test_tone_phase
+    if not streaming_active:
+        return jsonify({'success': False, 'error': '请先开始串流再测试'}), 400
+    data = request.json or {}
+    channel = str(data.get('channel', 'chest')).lower()
+    if channel not in ('chest', 'left', 'right'):
+        return jsonify({'success': False, 'error': 'Invalid test channel'}), 400
+    test_tone_channel = channel
+    test_tone_start = time.time()
+    test_tone_until = test_tone_start + 1.5
+    test_tone_phase = 0.0
+    web_log_message(f"Hardware test tone: {channel}")
+    return jsonify({'success': True, 'channel': channel, 'duration': 1.5})
 
 
 @app.route('/api/stream/start', methods=['POST'])
@@ -762,7 +819,7 @@ def toggle_noise_reduction():
 
 def audio_streaming_worker():
     """Worker thread for audio capture, processing, visualization, and UDP fan-out."""
-    global streaming_active
+    global streaming_active, test_tone_channel, test_tone_phase
 
     last_level_emit = time.time()
     last_stats_emit = time.time()
@@ -798,6 +855,37 @@ def audio_streaming_worker():
                     break
                 time.sleep(0.02)
                 continue
+
+            # Hardware test tone injection (chest 80 Hz, shoulders 1000 Hz L/R).
+            if test_tone_channel and time.time() < test_tone_until and np is not None:
+                frames = max(1, len(audio_data) // 4)
+                freq = 80.0 if test_tone_channel == 'chest' else 1000.0
+                t = test_tone_phase + (2.0 * np.pi * freq) * np.arange(frames, dtype=np.float64) / max(1, sound_sender.RATE)
+                wave = (np.sin(t) * 9000.0).astype(np.int16)
+                stereo = np.zeros((frames, 2), dtype=np.int16)
+                if test_tone_channel == 'chest':
+                    stereo[:, 0] = wave
+                    stereo[:, 1] = wave
+                elif test_tone_channel == 'left':
+                    stereo[:, 0] = wave
+                else:
+                    stereo[:, 1] = wave
+                test_tone_phase = (test_tone_phase + 2.0 * np.pi * freq * frames / max(1, sound_sender.RATE)) % (2.0 * np.pi)
+                sound_sender.send(stereo.tobytes())
+                now_t = time.time()
+                if now_t - last_level_emit >= 0.033:
+                    out_arr = stereo[:, 0].astype(np.float32)
+                    rms_val = float(np.sqrt(np.mean(out_arr ** 2)) / 32768.0)
+                    metrics = {
+                        'rms': rms_val, 'peak': rms_val, 'out_rms': rms_val, 'out_peak': rms_val,
+                        'low_rms': rms_val, 'high_rms': rms_val, 'crossover': bool(sound_sender.CROSSOVER_ENABLED),
+                        'values': [int(v) for v in wave[::max(1, frames // 128)][:128]],
+                    }
+                    socketio.emit('audio_level', metrics, namespace='/logs')
+                    last_level_emit = now_t
+                continue
+            if test_tone_channel and time.time() >= test_tone_until:
+                test_tone_channel = None
 
             if noise_reduction_enabled and NOISE_REDUCE_AVAILABLE and np is not None:
                 try:

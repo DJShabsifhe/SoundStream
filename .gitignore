@@ -1,6 +1,7 @@
 .pio
 .venv/
 __pycache__/
+.DS_Store
 *.pyc
 desktop/node_modules/
 desktop/release/

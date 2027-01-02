@@ -110,6 +110,50 @@
                     <span class="switch-track"></span>
                   </label>
                 </div>
+
+                <div class="toggle-row">
+                  <div>
+                    <div class="toggle-title">低延迟模式</div>
+                    <div class="toggle-desc">小缓冲，适合视频/游戏（重新开始生效）</div>
+                  </div>
+                  <label class="switch">
+                    <input type="checkbox" id="lowLatencyToggle">
+                    <span class="switch-track"></span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="field">
+                <div class="field-row">
+                  <label class="label" for="crossoverFreqSlider">分频点</label>
+                  <span id="crossoverFreqValue" class="mono" style="font-size:12px; font-weight:700;">220 Hz</span>
+                </div>
+                <input id="crossoverFreqSlider" type="range" min="80" max="400" step="5" value="220" class="slider">
+              </div>
+
+              <div class="field">
+                <div class="field-row">
+                  <label class="label" for="chestGainSlider">胸部强度</label>
+                  <span id="chestGainValue" class="mono" style="font-size:12px; font-weight:700;">100%</span>
+                </div>
+                <input id="chestGainSlider" type="range" min="0" max="200" step="5" value="100" class="slider">
+              </div>
+
+              <div class="field">
+                <div class="field-row">
+                  <label class="label" for="shoulderGainSlider">肩部强度</label>
+                  <span id="shoulderGainValue" class="mono" style="font-size:12px; font-weight:700;">100%</span>
+                </div>
+                <input id="shoulderGainSlider" type="range" min="0" max="200" step="5" value="100" class="slider">
+              </div>
+
+              <div class="field">
+                <div class="label">声道测试（V2）</div>
+                <div class="btn-row" style="flex-wrap:wrap;">
+                  <button type="button" class="btn btn-sm" id="testChestBtn">测试胸部</button>
+                  <button type="button" class="btn btn-sm" id="testLeftBtn">测试左肩</button>
+                  <button type="button" class="btn btn-sm" id="testRightBtn">测试右肩</button>
+                </div>
               </div>
             </div>
           </div>

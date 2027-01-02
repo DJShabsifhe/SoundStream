@@ -8,7 +8,12 @@ let isStreaming = false;
 let isMuted = false;
 let crossoverEnabled = false;
 let voiceBoostEnabled = true;
+let lowLatencyEnabled = false;
+let chestGain = 1.0;
+let shoulderGain = 1.0;
 let crossoverFreq = 220;
+let crossoverFreqDebounceTimer = null;
+let zoneGainDebounceTimer = null;
 let streamCrossoverSupported = false;
 let sampleRate = 8000;
 let volumeFactor = 2.0;
@@ -264,6 +269,28 @@ function updateCrossoverAvailability() {
       ? 'V2 背心：可设胸部低频、左右肩高频'
       : 'V1 背心不支持分频';
   }
+
+  const freqSlider = document.getElementById('crossoverFreqSlider');
+  const freqValue = document.getElementById('crossoverFreqValue');
+  const chestSlider = document.getElementById('chestGainSlider');
+  const chestValue = document.getElementById('chestGainValue');
+  const shoulderSlider = document.getElementById('shoulderGainSlider');
+  const shoulderValue = document.getElementById('shoulderGainValue');
+  if (freqSlider) {
+    freqSlider.disabled = !supported;
+    freqSlider.value = String(Math.round(crossoverFreq));
+  }
+  if (freqValue) freqValue.textContent = `${Math.round(crossoverFreq)} Hz`;
+  if (chestSlider) {
+    chestSlider.disabled = !supported;
+    chestSlider.value = String(Math.round(chestGain * 100));
+  }
+  if (chestValue) chestValue.textContent = `${Math.round(chestGain * 100)}%`;
+  if (shoulderSlider) {
+    shoulderSlider.disabled = !supported;
+    shoulderSlider.value = String(Math.round(shoulderGain * 100));
+  }
+  if (shoulderValue) shoulderValue.textContent = `${Math.round(shoulderGain * 100)}%`;
   return supported;
 }
 
@@ -702,6 +729,13 @@ function applyStreamStatus(status) {
     voiceToggle.checked = Boolean(voiceBoostEnabled);
   }
 
+  if (typeof status.crossover_freq === 'number') crossoverFreq = status.crossover_freq;
+  if (typeof status.chest_gain === 'number') chestGain = status.chest_gain;
+  if (typeof status.shoulder_gain === 'number') shoulderGain = status.shoulder_gain;
+  if (typeof status.low_latency === 'boolean') lowLatencyEnabled = status.low_latency;
+  const lowLatencyToggle = document.getElementById('lowLatencyToggle');
+  if (lowLatencyToggle) lowLatencyToggle.checked = Boolean(lowLatencyEnabled);
+  updateCrossoverAvailability();
 
   renderDevices();
 }
@@ -750,6 +784,13 @@ function setupEventListeners() {
   document.getElementById('volumeSlider')?.addEventListener('input', (e) => onVolumeInput(e.target.value));
   document.getElementById('crossoverToggle')?.addEventListener('change', (e) => setCrossover(e.target.checked));
   document.getElementById('noiseReductionToggle')?.addEventListener('change', toggleNoiseReduction);
+  document.getElementById('lowLatencyToggle')?.addEventListener('change', toggleLowLatency);
+  document.getElementById('crossoverFreqSlider')?.addEventListener('input', onCrossoverFreqInput);
+  document.getElementById('chestGainSlider')?.addEventListener('input', onZoneGainInput);
+  document.getElementById('shoulderGainSlider')?.addEventListener('input', onZoneGainInput);
+  document.getElementById('testChestBtn')?.addEventListener('click', () => triggerTestTone('chest'));
+  document.getElementById('testLeftBtn')?.addEventListener('click', () => triggerTestTone('left'));
+  document.getElementById('testRightBtn')?.addEventListener('click', () => triggerTestTone('right'));
   document.getElementById('voiceBoostToggle')?.addEventListener('change', toggleVoiceBoost);
 
   document.getElementById('audioDeviceSelect')?.addEventListener('change', (e) => {
@@ -863,6 +904,120 @@ async function toggleVoiceBoost(e) {
   }
 }
 
+async function toggleLowLatency(e) {
+  const next = Boolean(e.target.checked);
+  try {
+    const res = await fetch(`${API_BASE}/api/audio/volume`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ low_latency: next }),
+    });
+    const result = await res.json();
+    if (result.success) {
+      lowLatencyEnabled = Boolean(result.low_latency);
+      e.target.checked = lowLatencyEnabled;
+      showToast(lowLatencyEnabled ? '已开启低延迟（重新开始播放后生效）' : '已切回稳定模式（重新开始播放后生效）');
+    } else {
+      e.target.checked = !next;
+      showToast(result.error || '设置失败');
+    }
+  } catch {
+    e.target.checked = !next;
+    showToast('设置失败');
+  }
+}
+
+function onCrossoverFreqInput(e) {
+  const val = Math.round(parseFloat(e.target.value));
+  const label = document.getElementById('crossoverFreqValue');
+  if (label) label.textContent = `${val} Hz`;
+  clearTimeout(crossoverFreqDebounceTimer);
+  crossoverFreqDebounceTimer = setTimeout(async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/audio/crossover`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ freq: val }),
+      });
+      const result = await res.json();
+      if (result.success) {
+        crossoverFreq = result.crossover_freq;
+        updateCrossoverAvailability();
+        updateVisualizerChrome();
+      } else {
+        showToast(result.error || '分频点设置失败');
+      }
+    } catch {
+      showToast('分频点设置失败');
+    }
+  }, 120);
+}
+
+function onZoneGainInput() {
+  const chestSlider = document.getElementById('chestGainSlider');
+  const shoulderSlider = document.getElementById('shoulderGainSlider');
+  const chestValue = document.getElementById('chestGainValue');
+  const shoulderValue = document.getElementById('shoulderGainValue');
+  chestGain = chestSlider ? parseFloat(chestSlider.value) / 100 : chestGain;
+  shoulderGain = shoulderSlider ? parseFloat(shoulderSlider.value) / 100 : shoulderGain;
+  if (chestValue) chestValue.textContent = `${Math.round(chestGain * 100)}%`;
+  if (shoulderValue) shoulderValue.textContent = `${Math.round(shoulderGain * 100)}%`;
+  clearTimeout(zoneGainDebounceTimer);
+  zoneGainDebounceTimer = setTimeout(async () => {
+    try {
+      await fetch(`${API_BASE}/api/audio/crossover`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chest_gain: chestGain, shoulder_gain: shoulderGain }),
+      });
+    } catch {
+      /* ignore transient */
+    }
+  }, 120);
+}
+
+async function triggerTestTone(channel) {
+  try {
+    const res = await fetch(`${API_BASE}/api/audio/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ channel }),
+    });
+    const result = await res.json();
+    if (result.success) {
+      const label = channel === 'chest' ? '胸部' : (channel === 'left' ? '左肩' : '右肩');
+      showToast(`正在测试${label}`);
+    } else {
+      showToast(result.error || '测试失败');
+    }
+  } catch {
+    showToast('测试失败');
+  }
+}
+
+async function updateDeviceVolume(index, rawValue) {
+  const d = devices[index];
+  if (!d) return;
+  const vol = parseFloat(rawValue);
+  try {
+    const res = await fetch(`${API_BASE}/api/devices/${index}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: d.name, ip: d.ip, port: d.port, volume: vol }),
+    });
+    const result = await res.json();
+    if (result.success) {
+      devices = result.devices;
+      renderDevices();
+      renderSetupDevices();
+    } else {
+      showToast(result.error || '强度设置失败');
+    }
+  } catch {
+    showToast('强度设置失败');
+  }
+}
+
 async function toggleMute() {
   const nextMuted = !isMuted;
   try {
@@ -905,6 +1060,8 @@ async function setCrossover(enabled) {
     if (result.success) {
       crossoverEnabled = Boolean(result.crossover_enabled);
       if (typeof result.crossover_freq === 'number') crossoverFreq = result.crossover_freq;
+      if (typeof result.chest_gain === 'number') chestGain = result.chest_gain;
+      if (typeof result.shoulder_gain === 'number') shoulderGain = result.shoulder_gain;
       if (typeof result.crossover_supported === 'boolean') streamCrossoverSupported = result.crossover_supported;
       const toggle = document.getElementById('crossoverToggle');
       if (toggle) toggle.checked = isCrossoverSupported() && crossoverEnabled;
@@ -1061,6 +1218,9 @@ function renderDevices() {
     const rttText = (isStreaming && st && st.avg_rtt_ms != null) ? `${st.avg_rtt_ms.toFixed(0)}ms` : '--';
     const lossText = (isStreaming && st && st.packets_sent >= 10) ? `${st.loss_pct.toFixed(1)}%` : '--';
     const dropText = (isStreaming && st) ? String(st.packets_dropped || 0) : '0';
+    const rssiText = (st && st.rssi_dbm != null) ? `${st.rssi_dbm} dBm` : '--';
+    const bufferText = (st && st.buffer_level != null) ? String(st.buffer_level) : '--';
+    const deviceVolume = (typeof device.volume === 'number') ? device.volume : 1.0;
 
     return `
       <div class="device-card ${meta.key}">
@@ -1087,11 +1247,18 @@ function renderDevices() {
             <span>RTT <strong>${rttText}</strong></span>
             <span>丢包 <strong>${lossText}</strong></span>
             <span>丢帧 <strong>${dropText}</strong></span>
+            <span>信号 <strong>${rssiText}</strong></span>
+            <span>缓冲 <strong>${bufferText}</strong></span>
           </div>
           <span class="status-pill ${meta.key}" style="height:22px; font-size:11px; padding:0 8px;">
             <span class="led-dot ${meta.key}"></span>
             <span>${meta.text}</span>
           </span>
+        </div>
+        <div style="display:flex; align-items:center; gap:8px; margin-top:8px;">
+          <span class="mono" style="font-size:11px; color:var(--ink-muted);">本机强度</span>
+          <input type="range" min="0" max="2" step="0.05" value="${deviceVolume.toFixed(2)}" onchange="updateDeviceVolume(${index}, this.value)" style="flex:1;">
+          <span class="mono" style="font-size:11px; width:42px; text-align:right;">${deviceVolume.toFixed(2)}x</span>
         </div>
       </div>`;
   }).join('');

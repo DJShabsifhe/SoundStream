@@ -6,6 +6,7 @@
 #include <driver/i2s_std.h>
 #include <Arduino.h>
 #include <Adafruit_NeoPixel.h>
+#include <ArduinoOTA.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/semphr.h>
@@ -83,6 +84,9 @@ static i2s_chan_handle_t i2s_tx_handle = NULL;
 static i2s_chan_handle_t i2s_tx_handle1 = NULL;
 WiFiUDP control_udp;
 static bool firmware_crossover_enabled = true;
+static float firmware_crossover_freq = (float)CROSSOVER_FREQ_HZ;
+static float firmware_chest_gain = 1.0f;
+static float firmware_shoulder_gain = 1.0f;
 // Per-channel 2nd-order complementary crossover state (L/R shoulders)
 static float lp_l1 = 0.0f, lp_l2 = 0.0f;
 static float lp_r1 = 0.0f, lp_r2 = 0.0f;
@@ -119,6 +123,7 @@ static bool diag_underrun_latched = false;
 #endif
 
 void setup_i2s();
+String get_device_name_with_mac();
 static void audioPlaybackTask(void* arg);
 void broadcast_device_info();
 void handle_discovery_request();
@@ -382,6 +387,20 @@ void setup() {
     Serial.println(WiFi.localIP());
     Serial.printf("SSID: %s, Signal Strength (RSSI): %d dBm\n", WiFi.SSID().c_str(), (int)WiFi.RSSI());
 
+    // Wireless OTA firmware updates (PlatformIO: -t upload --upload-port <device-ip>)
+    {
+        String otaHost = get_device_name_with_mac();
+        ArduinoOTA.setHostname(otaHost.c_str());
+        ArduinoOTA.onStart([]() {
+            set_led_color(LED_COLOR_BUFFER_FULL_R, LED_COLOR_BUFFER_FULL_G, LED_COLOR_BUFFER_FULL_B);
+        });
+        ArduinoOTA.onEnd([]() {
+            set_led_color(LED_COLOR_CONNECTED_R, LED_COLOR_CONNECTED_G, LED_COLOR_CONNECTED_B);
+        });
+        ArduinoOTA.begin();
+        Serial.printf("OTA ready: %s\n", otaHost.c_str());
+    }
+
     // Only initialize audio after WiFi is connected
     setup_i2s();
 
@@ -551,11 +570,10 @@ void sound_play() {
 
     last_play_ms = millis();
 
-    // Start playing - show blue
-    if (!is_playing) {
-        set_led_color(LED_COLOR_PLAYING_R, LED_COLOR_PLAYING_G, LED_COLOR_PLAYING_B);
-        is_playing = true;
-    }
+    // Start/resume playing - always restore blue (also recovers from the
+    // orange "buffer full" indication without waiting for the queue to empty).
+    set_led_color(LED_COLOR_PLAYING_R, LED_COLOR_PLAYING_G, LED_COLOR_PLAYING_B);
+    is_playing = true;
 
     AudioBuffer* currentBuffer = &current;
 
@@ -567,7 +585,7 @@ void sound_play() {
     const int frames = currentBuffer->length / 4; // 16-bit stereo frames
     const int16_t* in = (const int16_t*)currentBuffer->data;
     const float dt = 1.0f / (float)SAMPLE_RATE;
-    float cutoff = (float)CROSSOVER_FREQ_HZ;
+    float cutoff = firmware_crossover_freq;
     if (cutoff < 60.0f) cutoff = 60.0f;
     if (cutoff > (float)SAMPLE_RATE * 0.45f) cutoff = (float)SAMPLE_RATE * 0.45f;
     const float rc = 1.0f / (2.0f * 3.14159265f * cutoff);
@@ -596,6 +614,9 @@ void sound_play() {
             shoulder_l = l;                   // full-band L to left shoulder
             shoulder_r = r;                   // full-band R to right shoulder
         }
+        chest_f *= firmware_chest_gain;
+        shoulder_l *= firmware_shoulder_gain;
+        shoulder_r *= firmware_shoulder_gain;
 
         if (chest_f > 32767.0f) chest_f = 32767.0f;
         if (chest_f < -32768.0f) chest_f = -32768.0f;
@@ -767,6 +788,7 @@ void handle_discovery_request() {
     if (packetSize) {
         char buffer[256];
         int len = discovery_udp.read(buffer, sizeof(buffer) - 1);
+        discovery_udp.clear();
         if (len > 0) {
             buffer[len] = '\0';
             String request = String(buffer);
@@ -838,6 +860,8 @@ void loop() {
         Serial.println(WiFi.localIP());
     }
 
+    ArduinoOTA.handle();
+
     // Handle device discovery
     if (DISCOVERY_ENABLED) {
         static unsigned long last_broadcast = 0;
@@ -858,10 +882,27 @@ void loop() {
     if (control_size > 0) {
         char control_buf[64];
         int control_len = control_udp.read(control_buf, sizeof(control_buf) - 1);
+        control_udp.clear();
         if (control_len > 0) {
             control_buf[control_len] = '\0';
             if (strncmp(control_buf, "CROSSOVER|", 10) == 0) {
                 firmware_crossover_enabled = (control_buf[10] == '1');
+                const char* p = strchr(control_buf + 10, '|');
+                if (p != NULL) {
+                    int freq = atoi(p + 1);
+                    float max_freq = (float)SAMPLE_RATE * 0.45f;
+                    if (freq < 60) freq = 60;
+                    if ((float)freq > max_freq) freq = (int)max_freq;
+                    firmware_crossover_freq = (float)freq;
+                }
+            } else if (strncmp(control_buf, "GAINS|", 6) == 0) {
+                int cg = 100, sg = 100;
+                if (sscanf(control_buf + 6, "%d|%d", &cg, &sg) == 2) {
+                    if (cg < 0) cg = 0; if (cg > 300) cg = 300;
+                    if (sg < 0) sg = 0; if (sg > 300) sg = 300;
+                    firmware_chest_gain = cg / 100.0f;
+                    firmware_shoulder_gain = sg / 100.0f;
+                }
             }
         }
     }
@@ -922,9 +963,11 @@ void loop() {
                         // ACK must go out from the same bound socket/port (6666);
                         // a separate ephemeral sender port gets filtered by the
                         // Windows host firewall on the PC sender side.
-                        const char* ack_payload = ACK_PAYLOAD;
+                        char ack_buf[72];
+                        snprintf(ack_buf, sizeof(ack_buf), "%s|%d|%d",
+                                 ACK_PAYLOAD, (int)WiFi.RSSI(), (int)buffersAvailable);
                         udp.beginPacket(udp.remoteIP(), udp.remotePort());
-                        udp.write((const uint8_t *)ack_payload, strlen(ack_payload));
+                        udp.write((const uint8_t *)ack_buf, strlen(ack_buf));
 #ifdef DIAG_LOG
                         int ack_result = udp.endPacket();
                         if (ack_result) diag_ack++; else diag_ackfail++;

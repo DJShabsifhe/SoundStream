@@ -63,6 +63,9 @@ DEFAULT_CONFIG = {
         "volume_factor": 2.0,
         "muted": False,
         "voice_boost": True,
+        "low_latency": False,
+        "chest_gain": 1.0,
+        "shoulder_gain": 1.0,
         "crossover_enabled": False,
         "crossover_freq": 220,
         "audio_source": "blackhole",
@@ -72,7 +75,7 @@ DEFAULT_CONFIG = {
     "network": {
         "socket_timeout": 0.05,
         "ack_timeout": 0.05,
-        "queue_maxsize": 4
+        "queue_maxsize": 64
     },
     "devices": [],
     "logging": {
@@ -114,6 +117,9 @@ def sanitize_config(cfg):
     audio_cfg['volume_factor'] = max(0.0, min(MAX_VOLUME_FACTOR, volume))
     audio_cfg['muted'] = bool(audio_cfg.get('muted', False))
     audio_cfg['voice_boost'] = bool(audio_cfg.get('voice_boost', True))
+    audio_cfg['low_latency'] = bool(audio_cfg.get('low_latency', False))
+    audio_cfg['chest_gain'] = max(0.0, min(3.0, float(audio_cfg.get('chest_gain', 1.0))))
+    audio_cfg['shoulder_gain'] = max(0.0, min(3.0, float(audio_cfg.get('shoulder_gain', 1.0))))
     audio_cfg['crossover_enabled'] = bool(audio_cfg.get('crossover_enabled', False))
     crossover_freq = int(audio_cfg.get('crossover_freq', 220))
     max_freq = max(100, audio_cfg['rate'] // 2 - 100)
@@ -123,7 +129,7 @@ def sanitize_config(cfg):
     net_cfg = cfg.setdefault('network', {})
     net_cfg['socket_timeout'] = max(0.0, float(net_cfg.get('socket_timeout', 0.05)))
     net_cfg['ack_timeout'] = max(0.0, float(net_cfg.get('ack_timeout', 0.05)))
-    net_cfg['queue_maxsize'] = max(1, int(net_cfg.get('queue_maxsize', 4)))
+    net_cfg['queue_maxsize'] = max(1, min(256, int(net_cfg.get('queue_maxsize', 64))))
 
     if not isinstance(cfg.get('devices'), list):
         cfg['devices'] = []
@@ -148,6 +154,10 @@ def validate_device(device):
     if not 1 <= port <= 65535:
         return None, "Port must be between 1 and 65535"
     clean = {'name': name, 'ip': ip_str, 'port': port}
+    try:
+        clean['volume'] = max(0.0, min(4.0, float(device.get('volume', 1.0))))
+    except (TypeError, ValueError):
+        clean['volume'] = 1.0
     firmware = str(device.get('firmware', '')).strip().lower()
     if firmware:
         clean['firmware'] = firmware
@@ -214,6 +224,9 @@ PACKET_BYTES = config['audio']['packet_bytes']
 VOLUME_FACTOR = config['audio']['volume_factor']
 MUTED = config['audio']['muted']
 VOICE_BOOST_ENABLED = config['audio']['voice_boost']
+LOW_LATENCY_MODE = config['audio']['low_latency']
+CHEST_GAIN = config['audio']['chest_gain']
+SHOULDER_GAIN = config['audio']['shoulder_gain']
 CROSSOVER_ENABLED = config['audio']['crossover_enabled']
 CROSSOVER_FREQ = config['audio']['crossover_freq']
 AUDIO_SOURCE = config['audio']['audio_source']
@@ -234,7 +247,7 @@ UI_ENABLE_COLORS = config['ui']['enable_colors']
 def sync_globals_from_config():
     """Refresh module-level globals after config changes."""
     global DEVICES, FORMAT, CHANNELS, RATE, CHUNK, PACKET_BYTES
-    global VOLUME_FACTOR, MUTED, VOICE_BOOST_ENABLED, CROSSOVER_ENABLED, CROSSOVER_FREQ
+    global VOLUME_FACTOR, MUTED, VOICE_BOOST_ENABLED, LOW_LATENCY_MODE, CHEST_GAIN, SHOULDER_GAIN, CROSSOVER_ENABLED, CROSSOVER_FREQ
     global AUDIO_SOURCE, LAST_AUDIO_DEVICE_NAME, EXCEPTION_ON_OVERFLOW
     global SOCKET_TIMEOUT, ACK_TIMEOUT, QUEUE_MAXSIZE
     global LOG_MAX_MESSAGES, LOG_TO_FILE, LOG_FILE_PATH
@@ -251,6 +264,9 @@ def sync_globals_from_config():
     VOLUME_FACTOR = config['audio']['volume_factor']
     MUTED = config['audio']['muted']
     VOICE_BOOST_ENABLED = config['audio']['voice_boost']
+    LOW_LATENCY_MODE = config['audio']['low_latency']
+    CHEST_GAIN = config['audio']['chest_gain']
+    SHOULDER_GAIN = config['audio']['shoulder_gain']
     CROSSOVER_ENABLED = config['audio']['crossover_enabled']
     CROSSOVER_FREQ = config['audio']['crossover_freq']
     AUDIO_SOURCE = config['audio']['audio_source']
@@ -286,12 +302,14 @@ DISCOVERY_TIMEOUT = 2.5  # Single-socket discovery window in seconds
 
 
 def send_device_crossover_control(device, enabled):
-    """Send the runtime crossover command to a 3-amplifier firmware device."""
-    payload = b"CROSSOVER|1" if enabled else b"CROSSOVER|0"
+    """Send runtime crossover enable/frequency and zone gains to a V2 device."""
     sock = None
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        payload = f"CROSSOVER|{1 if enabled else 0}|{int(round(CROSSOVER_FREQ))}".encode()
+        gains = f"GAINS|{int(round(CHEST_GAIN * 100))}|{int(round(SHOULDER_GAIN * 100))}".encode()
         sock.sendto(payload, (device['ip'], CONTROL_PORT))
+        sock.sendto(gains, (device['ip'], CONTROL_PORT))
     except OSError:
         pass
     finally:
@@ -315,6 +333,8 @@ def _new_device_stat(name):
         'last_error': None,
         'last_error_time': 0.0,
         'last_drop_time': 0.0,
+        'rssi_dbm': None,
+        'buffer_level': None,
         # Rolling 5-second link quality window
         'window_start': time.time(),
         'window_sent': 0,
@@ -404,6 +424,8 @@ def get_device_stats(is_streaming=True):
                 'last_ack_age_ms': last_ack_age_ms,
                 'queue_size': queue_size,
                 'last_error': st['last_error'],
+                'rssi_dbm': st.get('rssi_dbm'),
+                'buffer_level': st.get('buffer_level'),
                 'firmware': st.get('firmware'),
                 'firmware_version': st.get('firmware_version') or '',
                 'capabilities': list(st.get('capabilities') or []),
@@ -674,17 +696,24 @@ def device_sender_thread(device):
 
             now_wall = time.time()
             prev_ack_time = None
+            prev_status = None
             with stats_lock:
                 prev_st = device_stats.get(device_name)
                 if prev_st is not None:
                     prev_ack_time = prev_st.get('last_ack_time')
+                    prev_status = prev_st.get('status')
 
-            # First ACK after an offline gap: the pending timestamps are from
-            # packets sent before the device came back. Matching them would
-            # inflate RTT by the whole outage; discard them instead.
-            reconnected = prev_ack_time is None or (now_wall - prev_ack_time) > 0.25
-            if reconnected:
+            # A >250 ms ACK gap clears pending RTT timestamps, but MUST NOT
+            # reset the packet-loss window: short outages are exactly the loss
+            # we want the UI to report. Only a true reconnect/timeout resets it.
+            ack_gap = prev_ack_time is None or (now_wall - prev_ack_time) > 0.25
+            if ack_gap:
                 pending_acks.clear()
+            true_reconnect = (
+                prev_ack_time is None
+                or prev_status == 'timeout'
+                or (now_wall - prev_ack_time) > 3.0
+            )
 
             # Drop expired timestamps before matching
             while pending_acks and (now_perf - pending_acks[0]) > ack_expiry_s:
@@ -699,10 +728,21 @@ def device_sender_thread(device):
                 sent_at = pending_acks.pop()
                 rtt_ms = max(0.0, (now_perf - sent_at) * 1000.0)
 
+            rssi_dbm = None
+            buffer_level = None
+            try:
+                if len(ack_parts) >= 5 and ack_parts[4].strip():
+                    rssi_dbm = int(ack_parts[4].strip())
+                if len(ack_parts) >= 6 and ack_parts[5].strip():
+                    buffer_level = int(ack_parts[5].strip())
+            except ValueError:
+                rssi_dbm = None
+                buffer_level = None
+
             with stats_lock:
                 st = device_stats.setdefault(device_name, _new_device_stat(device_name))
-                if reconnected:
-                    # Start a clean link-quality window on reconnection so
+                if true_reconnect:
+                    # Start a clean link-quality window on real reconnection so
                     # packets sent while offline do not count as current loss.
                     st['window_start'] = now_wall
                     st['window_sent'] = 0
@@ -713,6 +753,10 @@ def device_sender_thread(device):
                 st['consecutive_timeouts'] = 0
                 st['last_ack_time'] = now_wall
                 st['last_error'] = None
+                if rssi_dbm is not None:
+                    st['rssi_dbm'] = rssi_dbm
+                if buffer_level is not None:
+                    st['buffer_level'] = buffer_level
                 st['firmware'] = firmware
                 st['firmware_version'] = firmware_version
                 st['capabilities'] = capabilities
@@ -770,7 +814,8 @@ def device_sender_thread(device):
                 prefill_bytes = max(4, (min(int(PACKET_BYTES), 512) // 4) * 4)
                 if prefill_bytes >= 4:
                     prefill_dur = (prefill_bytes / 4.0) / max(1, RATE)
-                    prefill_target = int(round(1.25 / prefill_dur))
+                    cushion_s = 0.08 if LOW_LATENCY_MODE else 1.25
+                    prefill_target = int(round(cushion_s / prefill_dur))
                     prefill_target = max(1, min(80, prefill_target))
                     speed = 3.0
                     prefill_count = int(math.ceil(prefill_target * speed / (speed - 1.0)))
@@ -821,6 +866,14 @@ def device_sender_thread(device):
 
             if chunk is None:  # Sentinel value to stop the thread
                 break
+
+            device_volume = float(device.get('volume', 1.0))
+            if device_volume != 1.0 and np is not None and len(chunk) >= 2:
+                try:
+                    samples = np.frombuffer(chunk, dtype=np.int16).astype(np.float32) * device_volume
+                    chunk = np.clip(samples, -32768.0, 32767.0).astype(np.int16).tobytes()
+                except Exception:
+                    pass
 
             # Pace each packet by its own audio duration (e.g. 10ms low-latency
             # loopback chunks or 16ms 512-byte packets) so the vest receives a
